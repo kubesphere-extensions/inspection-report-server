@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 /// Version of the report document contract. Bump it on breaking changes.
 pub const REPORT_DOCUMENT_VERSION: u32 = 1;
 
+/// Code of the notice of a render that ran out of time and left content out.
+pub const RENDER_TIMEOUT_NOTICE: &str = "renderTimeout";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportDocument {
@@ -26,6 +29,15 @@ pub struct ReportDocument {
     pub template: TemplateRef,
     /// Layout parameters of the PDF; the page ignores them.
     pub pdf: PdfOptions,
+}
+
+impl ReportDocument {
+    /// Whether the render ran out of time, so the document is cut short.
+    pub fn timed_out(&self) -> bool {
+        self.notices
+            .iter()
+            .any(|notice| notice.code == RENDER_TIMEOUT_NOTICE)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

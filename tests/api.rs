@@ -150,8 +150,12 @@ impl InspectionSource for Fake {
 const CUSTOM: &str = "schemaVersion: 1\ndefaultLanguage: zh\ntitle: \"Custom {{ task.name }}\"\nblocks:\n  - { kind: heading, text: \"{{ findings | length }} findings\" }\n";
 
 fn app(fake: Fake) -> (Router, Arc<Fake>) {
+    app_with(fake, Limits::default())
+}
+
+fn app_with(fake: Fake, limits: Limits) -> (Router, Arc<Fake>) {
     let fake = Arc::new(fake);
-    let engine = Arc::new(Engine::new(Limits::default()));
+    let engine = Arc::new(Engine::new(limits));
     let registry = Arc::new(Registry::new(engine.clone(), 1 << 20).unwrap());
     registry.apply(CustomSource {
         name: "custom".into(),
@@ -349,6 +353,31 @@ async fn reads_again_after_a_failure_or_a_change_of_plan() {
         .resource_version = Some("2".into());
     call(&app, "GET", "/api/v1/tasks/done/report", AUTH, None).await;
     assert_eq!(reads(), 4);
+}
+
+#[tokio::test]
+async fn does_not_cache_reports_cut_short() {
+    let (app, fake) = app_with(
+        Fake::default().with_task("done", "p", "Succeeded"),
+        Limits {
+            timeout: std::time::Duration::ZERO,
+            ..Limits::default()
+        },
+    );
+    for _ in 0..2 {
+        let (status, body, _) = call(&app, "GET", "/api/v1/tasks/done/report", AUTH, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let document = json_of(&body);
+        assert!(
+            document["notices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|notice| notice["code"] == "renderTimeout"),
+            "{document}"
+        );
+    }
+    assert_eq!(fake.result_reads.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

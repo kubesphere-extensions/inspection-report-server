@@ -442,6 +442,7 @@ blocks:
     );
     // The table itself stops; checking only between blocks would finish it.
     assert_eq!(document.blocks.len(), 1, "{:?}", document.blocks);
+    assert!(document.timed_out());
     assert!(
         matches!(&document.blocks[0], ReportBlock::Error { message, path } if message.contains("took too long") && path == "blocks[0]"),
         "{:?}",
@@ -585,4 +586,73 @@ fn checks_that_the_logo_is_an_image() {
         encode(b"<html>not an image</html>")
     ));
     assert_eq!(not_svg[0].path, "pdf.logo", "{not_svg:?}");
+    assert!(
+        issues(format!(
+            "data:image/svg+xml;base64,{}",
+            encode(br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#)
+        ))
+        .is_empty()
+    );
+    // 5000 by 1 pixels: small to send, wider than a logo may be.
+    const WIDE: &str = "iVBORw0KGgoAAAANSUhEUgAAE4gAAAABCAAAAAAXehtUAAAAHElEQVR42u3BMQEAAADCoPVPbQo/oAAAAACAuwETiQABoJhm3QAAAABJRU5ErkJggg==";
+    let wide = issues(format!("data:image/png;base64,{WIDE}"));
+    assert_eq!(wide[0].path, "pdf.logo", "{wide:?}");
+}
+
+#[test]
+fn counts_a_failed_section_once() {
+    let engine = Engine::new(Limits {
+        max_blocks: 2,
+        ..Limits::default()
+    });
+    let document = render(
+        &engine,
+        r#"
+schemaVersion: 1
+defaultLanguage: en
+title: R
+blocks:
+  - { kind: section, level: "3", blocks: [] }
+  - { kind: heading, text: after }
+"#,
+        &context(Scope::Platform),
+    );
+    assert_eq!(document.blocks.len(), 2, "{:?}", document.blocks);
+    assert!(
+        matches!(&document.blocks[0], ReportBlock::Error { message, path } if message.contains("level") && path == "blocks[0]")
+    );
+    assert!(matches!(&document.blocks[1], ReportBlock::Heading { text, .. } if text == "after"));
+}
+
+#[test]
+fn keeps_the_sections_that_render() {
+    let engine = Engine::new(Limits::default());
+    let document = render(
+        &engine,
+        r#"
+schemaVersion: 1
+defaultLanguage: en
+title: R
+blocks:
+  - kind: section
+    forEach: i in range(3)
+    level: "3 if i == 1 else 1"
+    title: "{{ i }}"
+    blocks: []
+"#,
+        &context(Scope::Platform),
+    );
+    assert_eq!(document.blocks.len(), 3, "{:?}", document.blocks);
+    assert!(
+        matches!(&document.blocks[0], ReportBlock::Section { title: Some(title), .. } if title == "0")
+    );
+    assert!(
+        matches!(&document.blocks[1], ReportBlock::Error { path, .. } if path == "blocks[0][1]"),
+        "{:?}",
+        document.blocks
+    );
+    assert!(
+        matches!(&document.blocks[2], ReportBlock::Section { title: Some(title), .. } if title == "2")
+    );
+    assert!(!document.timed_out());
 }

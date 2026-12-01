@@ -7,7 +7,9 @@ pub mod format;
 pub mod helpers;
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
+    io::Cursor,
     time::{Duration, Instant},
 };
 
@@ -20,8 +22,8 @@ use minijinja::{
 use crate::{
     context::DataContext,
     document::{
-        DescriptionItem, Notice, PdfOptions, REPORT_DOCUMENT_VERSION, ReportBlock, ReportDocument,
-        ReportTable, ReportText, TemplateRef,
+        DescriptionItem, Notice, PdfOptions, RENDER_TIMEOUT_NOTICE, REPORT_DOCUMENT_VERSION,
+        ReportBlock, ReportDocument, ReportTable, ReportText, TemplateRef,
     },
     error::TemplateIssue,
     template::{
@@ -173,6 +175,7 @@ impl Engine {
         let mut walker = Walker {
             engine: self,
             deadline: Instant::now() + self.limits.timeout,
+            timed_out: Cell::new(false),
             blocks: 0,
             over_limit: false,
             stopped: false,
@@ -245,6 +248,12 @@ impl Engine {
         let organization = pdf_text(&template.pdf.organization, "pdf.organization");
         let header = pdf_text(&template.pdf.header, "pdf.header");
         let footer = pdf_text(&template.pdf.footer, "pdf.footer");
+        if walker.timed_out.get() {
+            notices.push(Notice {
+                code: RENDER_TIMEOUT_NOTICE.into(),
+                message: TIMEOUT_MESSAGE.into(),
+            });
+        }
         let pdf = PdfOptions {
             // Typst reads paper names in lowercase only, though it parses any case.
             paper: template.pdf.paper.to_lowercase(),
@@ -381,18 +390,32 @@ pub fn decode_logo(uri: &str, max_bytes: usize) -> Result<(&'static str, Vec<u8>
     Ok((extension, bytes))
 }
 
+/// Largest width and height of a logo, in pixels.
+pub const MAX_LOGO_SIDE: u32 = 4096;
+
 /// Fails unless the logo decodes as the image its data URI declares, so a
-/// broken logo is found on load rather than on every export.
+/// broken logo is found on load rather than on every export. It decodes
+/// with bounded memory and keeps nothing: Typst's decoders memoize for the
+/// whole process, and previews would pile up their logos there.
 fn check_image(extension: &str, bytes: Vec<u8>) -> Result<(), String> {
-    use typst::{
-        foundations::Bytes,
-        visualize::{ExchangeFormat, RasterImage, SvgImage},
-    };
-    let data = Bytes::new(bytes);
     let decoded = match extension {
-        "png" => RasterImage::plain(data, ExchangeFormat::Png).map(drop),
-        "jpg" => RasterImage::plain(data, ExchangeFormat::Jpg).map(drop),
-        _ => SvgImage::new(data).map(drop),
+        "svg" => usvg::Tree::from_data(&bytes, &usvg::Options::default())
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        _ => {
+            let format = if extension == "png" {
+                image::ImageFormat::Png
+            } else {
+                image::ImageFormat::Jpeg
+            };
+            let mut reader = image::ImageReader::with_format(Cursor::new(&bytes), format);
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(MAX_LOGO_SIDE);
+            limits.max_image_height = Some(MAX_LOGO_SIDE);
+            limits.max_alloc = Some(u64::from(MAX_LOGO_SIDE).pow(2) * 4);
+            reader.limits(limits);
+            reader.decode().map(drop).map_err(|error| error.to_string())
+        }
     };
     decoded.map_err(|error| format!("the logo is not a readable {extension} image: {error}"))
 }
@@ -558,6 +581,8 @@ const TIMEOUT_MESSAGE: &str = "rendering took too long; the rest of the report i
 struct Walker<'e> {
     engine: &'e Engine,
     deadline: Instant,
+    /// A check found the deadline passed, so content was left out.
+    timed_out: Cell<bool>,
     /// Blocks produced so far, each counted once.
     blocks: usize,
     /// A block was refused because the report reached `max_blocks`.
@@ -595,9 +620,22 @@ impl Walker<'_> {
     /// expression checks it, and loops check it per item.
     fn check_deadline(&self) -> BlockResult<()> {
         if Instant::now() > self.deadline {
+            self.timed_out.set(true);
             return Err(TIMEOUT_MESSAGE.to_owned());
         }
         Ok(())
+    }
+
+    /// Puts an error block in place of a block that failed. A timeout stops
+    /// the report; other error blocks count toward the limit.
+    fn fail(&mut self, out: &mut Vec<ReportBlock>, message: String, path: String) {
+        let timeout = message == TIMEOUT_MESSAGE;
+        if timeout {
+            self.stopped = true;
+        }
+        if timeout || self.admit() {
+            out.push(ReportBlock::Error { message, path });
+        }
     }
 
     fn text(&self, source: &str, ctx: &Value) -> BlockResult<String> {
@@ -722,28 +760,17 @@ impl Walker<'_> {
                 .and_then(|()| self.block(template, ctx, &at))
             {
                 Ok(blocks) => {
+                    // Sections count what they produce while they expand.
+                    let counted = matches!(template, BlockTemplate::Section { .. });
                     for block in blocks {
-                        // Sections count themselves while they expand.
-                        if matches!(block, ReportBlock::Section { .. }) || self.admit() {
+                        if counted || self.admit() {
                             out.push(block);
                         } else {
                             break;
                         }
                     }
                 }
-                Err(message) => {
-                    let timeout = message == TIMEOUT_MESSAGE;
-                    if timeout {
-                        self.stopped = true;
-                    }
-                    // Error blocks count as blocks; the timeout marks the end.
-                    if timeout || self.admit() {
-                        out.push(ReportBlock::Error {
-                            message,
-                            path: at.clone(),
-                        });
-                    }
-                }
+                Err(message) => self.fail(&mut out, message, at.clone()),
             }
             if self.over_limit && !self.stopped {
                 self.stopped = true;
@@ -781,23 +808,39 @@ impl Walker<'_> {
                     if self.stopped {
                         break;
                     }
-                    self.check_deadline()?;
-                    let scope = self.vars(vars, &scope)?;
-                    if !self.condition(when, &scope, true)? {
-                        continue;
-                    }
+                    let at = if for_each.is_some() {
+                        format!("{path}[{index}]")
+                    } else {
+                        path.to_owned()
+                    };
+                    // Each section stands alone: one that fails, such as for
+                    // one cluster's data, is an error block in its place.
+                    let head = (|| {
+                        self.check_deadline()?;
+                        let scope = self.vars(vars, &scope)?;
+                        if !self.condition(when, &scope, true)? {
+                            return Ok(None);
+                        }
+                        let level = self.level(level, &scope)?;
+                        let title = self.optional_text(title, &scope)?;
+                        let cluster = self.optional_text(cluster, &scope)?;
+                        Ok(Some((scope, level, title, cluster)))
+                    })();
+                    let (scope, level, title, cluster) = match head {
+                        Ok(Some(head)) => head,
+                        Ok(None) => continue,
+                        Err(message) => {
+                            self.fail(&mut out, message, at);
+                            if self.over_limit {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
                     if !self.admit() {
                         break;
                     }
-                    let inner = if for_each.is_some() {
-                        format!("{path}[{index}].blocks")
-                    } else {
-                        format!("{path}.blocks")
-                    };
-                    let level = self.level(level, &scope)?;
-                    let title = self.optional_text(title, &scope)?;
-                    let cluster = self.optional_text(cluster, &scope)?;
-                    let children = self.blocks(blocks, &scope, &inner);
+                    let children = self.blocks(blocks, &scope, &format!("{at}.blocks"));
                     out.push(ReportBlock::Section {
                         level,
                         title,

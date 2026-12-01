@@ -265,8 +265,9 @@ async fn report(
                 .count();
             let complete = read > 0 && read == context.clusters.len();
             let document = Arc::new(render(state, selected, reference, Vec::new(), context).await?);
-            // A cluster that failed to report may answer on the next read.
-            if finished && complete {
+            // A cluster that failed to report may answer on the next read,
+            // and a render that ran out of time may finish on the next one.
+            if finished && complete && !document.timed_out() {
                 state.cache.put(key, document.clone()).await;
             }
             (document, read > 0)
