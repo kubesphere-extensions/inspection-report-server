@@ -25,6 +25,9 @@ pub struct DataContext {
     pub schema_version: u32,
     /// Language the report renders in, such as `zh` or `en`.
     pub lang: String,
+    /// Time zone of times in the report, such as `+08:00`; the `datetime`
+    /// filter uses it.
+    pub timezone: String,
     /// `platform` or `cluster` inspection.
     pub scope: Scope,
     pub task: TaskInfo,
@@ -144,6 +147,7 @@ pub struct Finding {
 
 pub struct ContextInput<'a> {
     pub lang: &'a str,
+    pub timezone: &'a str,
     pub scope: &'a ScopeParams,
     pub task: &'a TaskDto,
     pub plan: Option<&'a PlanDto>,
@@ -161,6 +165,7 @@ pub fn build(input: ContextInput<'_>) -> DataContext {
     DataContext {
         schema_version: DATA_CONTEXT_VERSION,
         lang: input.lang.to_owned(),
+        timezone: input.timezone.to_owned(),
         scope: input.scope.scope,
         task: TaskInfo {
             name: input.task.metadata.name.clone(),
@@ -505,6 +510,7 @@ mod tests {
         let scope = ScopeParams::platform();
         let context = build(ContextInput {
             lang: "zh",
+            timezone: "+00:00",
             scope: &scope,
             task: &task(),
             plan: None,

@@ -153,11 +153,35 @@ pub fn typst_language(language: &str) -> (String, Option<String>) {
     }
 }
 
-const PREAMBLE: &str = r##"#let fonts = (
-  serif: ("Times New Roman", "Noto Serif CJK SC", "Noto Serif SC", "Libertinus Serif"),
-  sans: ("Times New Roman", "SimHei", "Noto Sans CJK SC", "Noto Sans SC", "Libertinus Serif"),
-)
-#let line-stroke = 1pt + rgb("#cccccc60")
+const SERIF_FONTS: [&str; 4] = [
+    "Times New Roman",
+    "Noto Serif CJK SC",
+    "Noto Serif SC",
+    "Libertinus Serif",
+];
+const SANS_FONTS: [&str; 5] = [
+    "Times New Roman",
+    "SimHei",
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Libertinus Serif",
+];
+
+/// The font lists, with the template's font tried first.
+fn font_lists(font: Option<&str>) -> String {
+    let list = |fonts: &[&str]| {
+        let mut names: Vec<String> = font.map(typst_string).into_iter().collect();
+        names.extend(fonts.iter().map(|name| typst_string(name)));
+        typst_array(&names)
+    };
+    format!(
+        "#let fonts = (serif: {}, sans: {})",
+        list(&SERIF_FONTS),
+        list(&SANS_FONTS)
+    )
+}
+
+const PREAMBLE: &str = r##"#let line-stroke = 1pt + rgb("#cccccc60")
 
 #let report-title(body) = {
   set text(font: fonts.sans, tracking: 0.1em, size: 18pt)
@@ -294,6 +318,7 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
             .unwrap_or_else(|| "none".into())
     };
     let mut parts = vec![
+        font_lists(pdf.font.as_deref()),
         PREAMBLE.to_owned(),
         format!("#set document(title: {})", typst_string(name)),
         format!(
@@ -442,6 +467,11 @@ mod tests {
         assert!(source.contains("\"资源 // [x]\""));
         assert!(source.contains("alert(\"异常\")"));
         assert!(source.contains("#render-error(\"boom\", \"blocks[2]\")"));
+
+        let mut document = sample_document();
+        document.pdf.font = Some("Noto Sans CJK SC".into());
+        let source = typst_source(&document, "report", None);
+        assert!(source.contains("#let fonts = (serif: (\"Noto Sans CJK SC\", \"Times New Roman\""));
     }
 
     #[test]

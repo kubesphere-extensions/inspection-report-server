@@ -110,6 +110,7 @@ fn render(name: &str, scope: Scope) -> ReportDocument {
     };
     let context = build(ContextInput {
         lang: "zh",
+        timezone: "+08:00",
         scope: &scope,
         task: &task,
         plan: None,
@@ -122,7 +123,6 @@ fn render(name: &str, scope: Scope) -> ReportDocument {
             builtin: true,
         },
         context: &context,
-        timezone: "+08:00",
         notices: Vec::new(),
     })
 }

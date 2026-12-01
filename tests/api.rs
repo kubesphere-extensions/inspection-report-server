@@ -401,6 +401,41 @@ async fn serves_context_templates_and_previews() {
     assert_eq!(document["template"]["name"], "preview");
     assert_eq!(document["title"], "Custom t");
 
+    assert_eq!(context["timezone"], "+00:00");
+    let (_, body, _) = call(
+        &app,
+        "GET",
+        "/api/v1/tasks/t/context?tz=%2B08:00",
+        AUTH,
+        None,
+    )
+    .await;
+    assert_eq!(json_of(&body)["timezone"], "+08:00");
+
+    // Requests that cannot be read fail with a JSON message too.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/previews")
+        .header(header::AUTHORIZATION, "Bearer token")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{not json"))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(json_of(&body)["message"].as_str().unwrap().contains("JSON"));
+    let (status, body, _) = call(
+        &app,
+        "GET",
+        "/api/v1/tasks/t/report?scope=bogus",
+        AUTH,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(json_of(&body)["message"].is_string());
+
     let (status, _, _) = call(&app, "GET", "/readyz", None, None).await;
     assert_eq!(status, StatusCode::OK);
 }

@@ -49,6 +49,9 @@ pub struct PdfOptions {
     /// Accent color as `#rrggbb`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_color: Option<String>,
+    /// Font family tried before the built-in ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organization: Option<String>,
     /// Logo as a `data:` URI.
@@ -157,16 +160,6 @@ pub enum ReportBlock {
 }
 
 impl ReportBlock {
-    /// Number of blocks, counting the blocks of sections.
-    pub fn count(&self) -> usize {
-        match self {
-            ReportBlock::Section { blocks, .. } => {
-                1 + blocks.iter().map(Self::count).sum::<usize>()
-            }
-            _ => 1,
-        }
-    }
-
     pub fn has_error(&self) -> bool {
         match self {
             ReportBlock::Error { .. } => true,

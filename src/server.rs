@@ -6,13 +6,13 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{FromRequest, FromRequestParts, Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tower_http::trace::TraceLayer;
 
 use crate::{
@@ -54,6 +54,40 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", api)
         .layer(TraceLayer::new_for_http())
         .with_state(Arc::new(state))
+}
+
+/// `Query` that rejects with a JSON error, as every other failure does.
+pub struct JsonQuery<T>(pub T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for JsonQuery<T> {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        Query::<T>::from_request_parts(parts, state)
+            .await
+            .map(|Query(value)| JsonQuery(value))
+            .map_err(|rejection| Error::InvalidRequest {
+                status: rejection.status().as_u16(),
+                message: rejection.body_text(),
+            })
+    }
+}
+
+/// `Json` that rejects with a JSON error, as every other failure does.
+pub struct JsonBody<T>(pub T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
+    type Rejection = Error;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        Json::<T>::from_request(request, state)
+            .await
+            .map(|Json(value)| JsonBody(value))
+            .map_err(|rejection| Error::InvalidRequest {
+                status: rejection.status().as_u16(),
+                message: rejection.body_text(),
+            })
+    }
 }
 
 async fn require_auth(request: Request, next: Next) -> Response {
@@ -150,6 +184,7 @@ async fn data_context(
         .await?;
     Ok(context::build(ContextInput {
         lang: &request.lang,
+        timezone: &request.timezone,
         scope: request.scope,
         task,
         plan,
@@ -163,7 +198,6 @@ async fn render(
     template_ref: TemplateRef,
     notices: Vec<crate::document::Notice>,
     context: DataContext,
-    timezone: String,
 ) -> Result<ReportDocument> {
     let engine = state.engine.clone();
     let budget = engine.limits().timeout + Duration::from_secs(2);
@@ -172,7 +206,6 @@ async fn render(
             template: &template,
             template_ref,
             context: &context,
-            timezone: &timezone,
             notices,
         })
     });
@@ -221,17 +254,7 @@ async fn report(
         Some(document) => document,
         None => {
             let context = data_context(state, request, &task, plan.as_ref()).await?;
-            let document = Arc::new(
-                render(
-                    state,
-                    selected,
-                    reference,
-                    Vec::new(),
-                    context,
-                    request.timezone.clone(),
-                )
-                .await?,
-            );
+            let document = Arc::new(render(state, selected, reference, Vec::new(), context).await?);
             if finished {
                 state.cache.put(key, document.clone()).await;
             }
@@ -250,7 +273,7 @@ async fn get_report(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path(task): Path<String>,
-    Query(query): Query<RecordQuery>,
+    JsonQuery(query): JsonQuery<RecordQuery>,
 ) -> Result<Json<Arc<ReportDocument>>> {
     let auth = authorization(&headers)?;
     let request = request(&auth, &query, None)?;
@@ -270,8 +293,8 @@ async fn export_report(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path(task): Path<String>,
-    Query(query): Query<RecordQuery>,
-    Json(body): Json<ExportBody>,
+    JsonQuery(query): JsonQuery<RecordQuery>,
+    JsonBody(body): JsonBody<ExportBody>,
 ) -> Result<Response> {
     let auth = authorization(&headers)?;
     let name = body.name.trim().to_owned();
@@ -334,7 +357,7 @@ async fn get_context(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path(task): Path<String>,
-    Query(query): Query<RecordQuery>,
+    JsonQuery(query): JsonQuery<RecordQuery>,
 ) -> Result<Json<DataContext>> {
     let auth = authorization(&headers)?;
     let request = request(&auth, &query, None)?;
@@ -443,8 +466,8 @@ pub struct PreviewBody {
 async fn preview(
     State(state): State<Shared>,
     headers: HeaderMap,
-    Query(query): Query<RecordQuery>,
-    Json(body): Json<PreviewBody>,
+    JsonQuery(query): JsonQuery<RecordQuery>,
+    JsonBody(body): JsonBody<PreviewBody>,
 ) -> Result<Json<ReportDocument>> {
     let auth = authorization(&headers)?;
     let template =
@@ -467,7 +490,6 @@ async fn preview(
         },
         Vec::new(),
         context,
-        request.timezone.clone(),
     )
     .await?;
     Ok(Json(document))

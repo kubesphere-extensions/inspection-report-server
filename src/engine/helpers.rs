@@ -8,7 +8,8 @@ use minijinja::{
 
 use super::filters::to_number;
 
-pub fn register(env: &mut Environment<'static>) {
+/// `max_items` bounds the lists functions build, such as `product`.
+pub fn register(env: &mut Environment<'static>, max_items: usize) {
     env.add_function("rules", rules);
     env.add_function("samples", samples);
     env.add_function("top_across", top_across);
@@ -17,7 +18,9 @@ pub fn register(env: &mut Environment<'static>) {
     env.add_function("has_metric", has_metric);
     env.add_function("sample_count", sample_count);
     env.add_function("ratio", ratio);
-    env.add_function("product", product);
+    env.add_function("product", move |first: Value, second: Value| {
+        product(first, second, max_items)
+    });
 }
 
 fn present(value: Value) -> Option<Value> {
@@ -160,17 +163,21 @@ fn ratio(numerator: Value, denominator: Value) -> Value {
     Value::from(numerator.unwrap_or(0.0) / denominator)
 }
 
-/// `product(clusters, ['cpu', 'memory'])`: every pair `[a, b]`, `a` first.
-fn product(first: Value, second: Value) -> Result<Value, Error> {
-    let seconds: Vec<Value> = second
-        .try_iter()
-        .map_err(|_| Error::new(ErrorKind::InvalidOperation, "product needs two lists"))?
-        .collect();
-    let mut pairs = Vec::new();
-    for a in first
-        .try_iter()
-        .map_err(|_| Error::new(ErrorKind::InvalidOperation, "product needs two lists"))?
-    {
+/// `product(clusters, ['cpu', 'memory'])`: every pair `[a, b]`, `a` first,
+/// at most `max_items` of them.
+fn product(first: Value, second: Value, max_items: usize) -> Result<Value, Error> {
+    let not_lists = || Error::new(ErrorKind::InvalidOperation, "product needs two lists");
+    let firsts: Vec<Value> = first.try_iter().map_err(|_| not_lists())?.collect();
+    let seconds: Vec<Value> = second.try_iter().map_err(|_| not_lists())?.collect();
+    let total = firsts.len().saturating_mul(seconds.len());
+    if total > max_items {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            format!("product would have {total} pairs, more than the limit of {max_items}"),
+        ));
+    }
+    let mut pairs = Vec::with_capacity(total);
+    for a in firsts {
         for b in &seconds {
             pairs.push(Value::from(vec![a.clone(), b.clone()]));
         }
@@ -186,7 +193,7 @@ mod tests {
 
     fn render(source: &str) -> String {
         let mut env = Environment::new();
-        register(&mut env);
+        register(&mut env, 100);
         env.set_formatter(|out, state, value| {
             if value.kind() == ValueKind::Bool {
                 return out
@@ -234,6 +241,15 @@ mod tests {
         assert_eq!(
             render("{{ product([1, 2], ['a']) | list }}"),
             "[[1, 'a'], [2, 'a']]"
+        );
+        let mut env = Environment::new();
+        register(&mut env, 100);
+        let error = env
+            .render_str("{{ product(range(11), range(10)) }}", ())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("more than the limit of 100"),
+            "{error}"
         );
     }
 }

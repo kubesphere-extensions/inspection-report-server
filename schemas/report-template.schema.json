@@ -392,6 +392,14 @@
           "default": false,
           "type": "boolean"
         },
+        "font": {
+          "default": null,
+          "description": "Font family installed in the image, such as `Noto Sans CJK SC`; it is\ntried before the built-in fonts, which stand in for missing glyphs.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "footer": {
           "default": null,
           "description": "Page footer (text).",
@@ -490,6 +498,7 @@
       "$ref": "#/$defs/PdfTemplate",
       "default": {
         "cover": false,
+        "font": null,
         "footer": null,
         "header": null,
         "logo": null,

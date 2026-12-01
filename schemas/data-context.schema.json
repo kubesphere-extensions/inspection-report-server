@@ -292,11 +292,16 @@
     },
     "task": {
       "$ref": "#/$defs/TaskInfo"
+    },
+    "timezone": {
+      "description": "Time zone of times in the report, such as `+08:00`; the `datetime`\nfilter uses it.",
+      "type": "string"
     }
   },
   "required": [
     "schemaVersion",
     "lang",
+    "timezone",
     "scope",
     "task",
     "plan",

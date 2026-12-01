@@ -23,6 +23,10 @@ pub enum Error {
     #[snafu(display("{message}"))]
     BadRequest { message: String },
 
+    /// The query or body of a request could not be read.
+    #[snafu(display("{message}"))]
+    InvalidRequest { status: u16, message: String },
+
     #[snafu(display("report template {name} not found"))]
     TemplateNotFound { name: String },
 
@@ -81,6 +85,9 @@ impl Error {
         match self {
             Error::MissingAuth => StatusCode::UNAUTHORIZED,
             Error::BadRequest { .. } | Error::InvalidTemplate { .. } => StatusCode::BAD_REQUEST,
+            Error::InvalidRequest { status, .. } => {
+                StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_REQUEST)
+            }
             Error::TemplateNotFound { .. } => StatusCode::NOT_FOUND,
             Error::TemplateReadOnly { .. } | Error::NotFinished { .. } => StatusCode::CONFLICT,
             // Pass on what the inspection API decided, such as 403, 404 or 503.

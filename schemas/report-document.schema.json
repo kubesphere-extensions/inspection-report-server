@@ -36,6 +36,13 @@
         "cover": {
           "type": "boolean"
         },
+        "font": {
+          "description": "Font family tried before the built-in ones.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "footer": {
           "type": [
             "string",

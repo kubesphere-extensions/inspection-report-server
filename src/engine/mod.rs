@@ -66,8 +66,6 @@ pub struct RenderInput<'a> {
     pub template: &'a ReportTemplate,
     pub template_ref: TemplateRef,
     pub context: &'a DataContext,
-    /// Time zone for `datetime`, such as `+08:00`.
-    pub timezone: &'a str,
     /// Notices known before rendering, such as a template fallback.
     pub notices: Vec<Notice>,
 }
@@ -88,7 +86,7 @@ impl Engine {
             minijinja::escape_formatter(out, state, value)
         });
         filters::register(&mut env);
-        helpers::register(&mut env);
+        helpers::register(&mut env, limits.max_rows);
         Self { env, limits }
     }
 
@@ -118,13 +116,21 @@ impl Engine {
             checker.text(subtitle, &format!("subtitles[{index}]"));
         }
         let pdf = &template.pdf;
-        if pdf.paper.is_empty()
-            || !pdf
-                .paper
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        if pdf.paper.parse::<typst::layout::Paper>().is_err() {
+            checker.issue(
+                "pdf.paper",
+                format!(
+                    "{} is not a Typst paper name, such as a4 or us-letter",
+                    pdf.paper
+                ),
+            );
+        }
+        if pdf
+            .font
+            .as_deref()
+            .is_some_and(|font| font.trim().is_empty())
         {
-            checker.issue("pdf.paper", format!("unknown paper {}", pdf.paper));
+            checker.issue("pdf.font", "pdf.font must not be empty".into());
         }
         if let Some(color) = &pdf.primary_color {
             let valid = color.len() == 7
@@ -160,7 +166,6 @@ impl Engine {
             template,
             template_ref,
             context,
-            timezone,
             mut notices,
         } = input;
         let lang = context.lang.clone();
@@ -168,6 +173,7 @@ impl Engine {
             engine: self,
             deadline: Instant::now() + self.limits.timeout,
             blocks: 0,
+            over_limit: false,
             stopped: false,
             empty_text: language_chain(&lang, &template.default_language)
                 .iter()
@@ -177,10 +183,10 @@ impl Engine {
 
         let mut base = merge_maps([
             Value::from(Serde(context)),
-            Value::from(BTreeMap::from([
-                ("t".to_owned(), translator(template, &lang)),
-                ("timezone".to_owned(), Value::from(timezone)),
-            ])),
+            Value::from(BTreeMap::from([(
+                "t".to_owned(),
+                translator(template, &lang),
+            )])),
         ]);
         let mut globals = BTreeMap::new();
         for (name, source) in &template.vars {
@@ -241,6 +247,7 @@ impl Engine {
         let pdf = PdfOptions {
             paper: template.pdf.paper.clone(),
             primary_color: template.pdf.primary_color.clone(),
+            font: template.pdf.font.clone(),
             organization,
             logo: template.pdf.logo.clone(),
             header,
@@ -528,10 +535,16 @@ impl Checker {
     }
 }
 
+const TIMEOUT_MESSAGE: &str = "rendering took too long; the rest of the report is left out";
+
 struct Walker<'e> {
     engine: &'e Engine,
     deadline: Instant,
+    /// Blocks produced so far, each counted once.
     blocks: usize,
+    /// A block was refused because the report reached `max_blocks`.
+    over_limit: bool,
+    /// Nothing more renders: the deadline passed or the limit was reported.
     stopped: bool,
     /// Text of a table without rows that names none.
     empty_text: String,
@@ -550,6 +563,24 @@ fn with_var(ctx: &Value, name: &str, value: Value) -> Value {
 }
 
 impl Walker<'_> {
+    /// Counts one more block, or refuses it once the report is full.
+    fn admit(&mut self) -> bool {
+        if self.blocks >= self.engine.limits.max_blocks {
+            self.over_limit = true;
+            return false;
+        }
+        self.blocks += 1;
+        true
+    }
+
+    /// Fails once the render runs past its deadline; loops check it per item.
+    fn check_deadline(&self) -> BlockResult<()> {
+        if Instant::now() > self.deadline {
+            return Err(TIMEOUT_MESSAGE.to_owned());
+        }
+        Ok(())
+    }
+
     fn text(&self, source: &str, ctx: &Value) -> BlockResult<String> {
         if is_literal(source) {
             return Ok(source.to_owned());
@@ -661,28 +692,31 @@ impl Walker<'_> {
                 break;
             }
             let at = format!("{path}[{index}]");
-            if Instant::now() > self.deadline {
-                self.stopped = true;
-                out.push(ReportBlock::Error {
-                    message: "rendering took too long; the rest of the report is left out".into(),
-                    path: at,
-                });
-                break;
-            }
-            match self.block(template, ctx, &at) {
+            match self
+                .check_deadline()
+                .and_then(|()| self.block(template, ctx, &at))
+            {
                 Ok(blocks) => {
-                    self.blocks += blocks.iter().map(ReportBlock::count).sum::<usize>();
-                    out.extend(blocks);
+                    for block in blocks {
+                        // Sections count themselves while they expand.
+                        if matches!(block, ReportBlock::Section { .. }) || self.admit() {
+                            out.push(block);
+                        } else {
+                            break;
+                        }
+                    }
                 }
                 Err(message) => {
-                    self.blocks += 1;
+                    if message == TIMEOUT_MESSAGE {
+                        self.stopped = true;
+                    }
                     out.push(ReportBlock::Error {
                         message,
                         path: at.clone(),
                     });
                 }
             }
-            if self.blocks > self.engine.limits.max_blocks && !self.stopped {
+            if self.over_limit && !self.stopped {
                 self.stopped = true;
                 out.push(ReportBlock::Error {
                     message: format!(
@@ -715,9 +749,16 @@ impl Walker<'_> {
             } => {
                 let mut out = Vec::new();
                 for (index, scope) in self.scopes(for_each, ctx)?.into_iter().enumerate() {
+                    if self.stopped {
+                        break;
+                    }
+                    self.check_deadline()?;
                     let scope = self.vars(vars, &scope)?;
                     if !self.condition(when, &scope, true)? {
                         continue;
+                    }
+                    if !self.admit() {
+                        break;
                     }
                     let inner = if for_each.is_some() {
                         format!("{path}[{index}].blocks")
@@ -773,6 +814,7 @@ impl Walker<'_> {
                 let mut table_rows = Vec::new();
                 for scope in self.scopes(for_each, ctx)? {
                     for item in self.items(rows, &scope)? {
+                        self.check_deadline()?;
                         if limit.is_some_and(|limit| table_rows.len() >= limit) {
                             break;
                         }
@@ -865,6 +907,7 @@ impl Walker<'_> {
     fn line(&self, line: &LineTemplate, ctx: &Value) -> BlockResult<Vec<Vec<ReportText>>> {
         let mut out = Vec::new();
         for scope in self.scopes(&line.for_each, ctx)? {
+            self.check_deadline()?;
             let scope = self.vars(&line.vars, &scope)?;
             if !self.condition(&line.when, &scope, true)? {
                 continue;

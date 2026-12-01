@@ -124,8 +124,8 @@ Prometheus 样本：`labels`、`value`（数值，无法解析时为空）、`ra
 
 ## PDF
 
-`pdf` 的字段：`paper`（Typst 纸张名，默认 `a4`）、`primaryColor`（`#rrggbb`，用于标题）、`organization`、`header`、`footer`（文本字段）、`logo`（base64 的 PNG、JPEG 或 SVG data URI，默认上限 512 KiB）、`cover`（封面）、`toc`（目录）。字体只能使用镜像中已有的字体。
+`pdf` 的字段：`paper`（Typst 纸张名，默认 `a4`）、`primaryColor`（`#rrggbb`，用于标题）、`organization`、`header`、`footer`（文本字段）、`logo`（base64 的 PNG、JPEG 或 SVG data URI，默认上限 512 KiB）、`cover`（封面）、`toc`（目录）、`font`（字体族名，如 `Noto Sans CJK SC`）。`paper` 必须是 Typst 支持的纸张名，否则模板无法保存。`font` 只能使用镜像中已有的字体，排在内置字体之前，缺字时由内置字体补足。
 
 ## 限制
 
-每次渲染默认限时 5 秒，每个表达式有执行预算，整份报告最多 2000 个积木，每张表最多 5000 行，模板不超过 1 MiB。超出限制或求值出错的积木显示为错误积木，其余照常渲染。
+每次渲染默认限时 5 秒，每个表达式有执行预算，整份报告最多 2000 个积木（分组本身也计数），每张表与每个 `forEach` 最多 5000 项，`product` 的结果同样最多 5000 对，模板不超过 1 MiB。超出限制或求值出错的积木显示为错误积木，其余照常渲染。

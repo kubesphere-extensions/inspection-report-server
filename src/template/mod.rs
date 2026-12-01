@@ -69,6 +69,10 @@ pub struct PdfTemplate {
     /// Accent color as `#rrggbb`.
     #[serde(default)]
     pub primary_color: Option<String>,
+    /// Font family installed in the image, such as `Noto Sans CJK SC`; it is
+    /// tried before the built-in fonts, which stand in for missing glyphs.
+    #[serde(default)]
+    pub font: Option<String>,
     /// Organization on the cover and in the header (text).
     #[serde(default)]
     pub organization: Option<String>,
@@ -93,6 +97,7 @@ impl Default for PdfTemplate {
         Self {
             paper: default_paper(),
             primary_color: None,
+            font: None,
             organization: None,
             logo: None,
             header: None,

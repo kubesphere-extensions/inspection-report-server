@@ -50,6 +50,7 @@ fn context(scope: Scope) -> DataContext {
     };
     build(ContextInput {
         lang: "zh",
+        timezone: "+08:00",
         scope: &scope,
         task: &task,
         plan: None,
@@ -68,7 +69,6 @@ fn render(engine: &Engine, source: &str, context: &DataContext) -> ReportDocumen
             builtin: false,
         },
         context,
-        timezone: "+08:00",
         notices: Vec::new(),
     })
 }
@@ -252,11 +252,17 @@ blocks:
     assert!(
         matches!(&document.blocks[0], ReportBlock::Error { message, .. } if message.contains("more than 2"))
     );
-    let last = document.blocks.last().unwrap();
+    // Two sections and the first heading fit; the error marks where the
+    // report stops, inside the second section.
+    assert_eq!(count_blocks(&document.blocks), 3, "{:?}", document.blocks);
     assert!(
-        matches!(last, ReportBlock::Error { message, .. } if message.contains("more than 3 blocks")),
-        "{last:?}"
+        errors(&document.blocks)
+            .iter()
+            .any(|message| message.contains("more than 3 blocks")),
+        "{:?}",
+        document.blocks
     );
+    assert!(!format!("{:?}", document.blocks).contains("never"));
 
     let fuel = Engine::new(Limits {
         fuel: 50,
@@ -338,4 +344,123 @@ fn renders_the_built_in_templates() {
             );
         }
     }
+}
+
+/// Blocks of a document, counting the blocks of sections; errors do not count.
+fn count_blocks(blocks: &[ReportBlock]) -> usize {
+    blocks
+        .iter()
+        .map(|block| match block {
+            ReportBlock::Section { blocks, .. } => 1 + count_blocks(blocks),
+            ReportBlock::Error { .. } => 0,
+            _ => 1,
+        })
+        .sum()
+}
+
+fn errors(blocks: &[ReportBlock]) -> Vec<String> {
+    let mut out = Vec::new();
+    for block in blocks {
+        match block {
+            ReportBlock::Error { message, .. } => out.push(message.clone()),
+            ReportBlock::Section { blocks, .. } => out.extend(errors(blocks)),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn counts_each_block_once() {
+    // Three sections of two headings are nine blocks, within a limit of ten.
+    let engine = Engine::new(Limits {
+        max_blocks: 10,
+        ..Limits::default()
+    });
+    let document = render(
+        &engine,
+        r#"
+schemaVersion: 1
+defaultLanguage: en
+title: Report
+blocks:
+  - kind: section
+    forEach: i in range(3)
+    blocks:
+      - kind: section
+        blocks:
+          - { kind: heading, text: "{{ i }}" }
+"#,
+        &context(Scope::Platform),
+    );
+    assert!(errors(&document.blocks).is_empty(), "{:?}", document.blocks);
+    assert_eq!(count_blocks(&document.blocks), 9);
+}
+
+#[test]
+fn stops_expanding_at_the_block_limit() {
+    let engine = Engine::new(Limits {
+        max_blocks: 10,
+        ..Limits::default()
+    });
+    let document = render(
+        &engine,
+        "schemaVersion: 1\ndefaultLanguage: en\ntitle: R\nblocks:\n  - { kind: section, forEach: i in range(5000), blocks: [] }\n",
+        &context(Scope::Platform),
+    );
+    assert_eq!(count_blocks(&document.blocks), 10);
+    assert!(errors(&document.blocks)[0].contains("more than 10 blocks"));
+}
+
+#[test]
+fn stops_a_table_at_the_deadline() {
+    let engine = Engine::new(Limits {
+        timeout: std::time::Duration::from_millis(50),
+        ..Limits::default()
+    });
+    let started = std::time::Instant::now();
+    // Without the deadline, every row loops 2,000 times: seconds in all.
+    let document = render(
+        &engine,
+        r#"
+schemaVersion: 1
+defaultLanguage: en
+title: Report
+blocks:
+  - kind: table
+    rows: "range(5000)"
+    columns:
+      - { title: A, value: "{% for i in range(2000) %}{% endfor %}{{ row }}" }
+  - { kind: heading, text: after }
+"#,
+        &context(Scope::Platform),
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    // The table itself stops; checking only between blocks would finish it.
+    assert_eq!(document.blocks.len(), 1, "{:?}", document.blocks);
+    assert!(
+        matches!(&document.blocks[0], ReportBlock::Error { message, path } if message.contains("took too long") && path == "blocks[0]"),
+        "{:?}",
+        document.blocks
+    );
+}
+
+#[test]
+fn checks_paper_names_with_typst() {
+    let engine = Engine::new(Limits::default());
+    let issues = |paper: &str| {
+        let template = parse(
+            &format!("schemaVersion: 1\ndefaultLanguage: en\ntitle: R\npdf: {{ paper: {paper} }}\nblocks: []\n"),
+            1 << 20,
+        )
+        .unwrap();
+        engine.validate(&template)
+    };
+    assert!(issues("us-letter").is_empty());
+    assert!(issues("A4").is_empty());
+    assert_eq!(issues("letter")[0].path, "pdf.paper");
 }
