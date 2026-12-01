@@ -1,6 +1,7 @@
 //! Rendered reports of finished records. A record no longer changes once
-//! it finishes, and the key holds the template version, so a changed
-//! template takes effect at once.
+//! it finishes, and the key holds the versions of the template and the
+//! inspection task, so a change to either takes effect at once. Reports
+//! with a cluster that failed to report are not cached.
 
 use std::{num::NonZeroUsize, sync::Arc};
 
@@ -17,6 +18,8 @@ pub struct CacheKey {
     pub task_uid: String,
     pub template: String,
     pub template_version: String,
+    /// The inspection task's `resourceVersion`, none without the task.
+    pub plan_version: Option<String>,
     pub lang: String,
     pub timezone: String,
 }

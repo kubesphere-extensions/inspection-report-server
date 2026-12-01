@@ -152,6 +152,7 @@ impl Engine {
         }
         if let Some(logo) = &pdf.logo
             && let Err(message) = decode_logo(logo, self.limits.max_logo_bytes)
+                .and_then(|(extension, bytes)| check_image(extension, bytes))
         {
             checker.issue("pdf.logo", message);
         }
@@ -245,7 +246,8 @@ impl Engine {
         let header = pdf_text(&template.pdf.header, "pdf.header");
         let footer = pdf_text(&template.pdf.footer, "pdf.footer");
         let pdf = PdfOptions {
-            paper: template.pdf.paper.clone(),
+            // Typst reads paper names in lowercase only, though it parses any case.
+            paper: template.pdf.paper.to_lowercase(),
             primary_color: template.pdf.primary_color.clone(),
             font: template.pdf.font.clone(),
             organization,
@@ -377,6 +379,22 @@ pub fn decode_logo(uri: &str, max_bytes: usize) -> Result<(&'static str, Vec<u8>
         ));
     }
     Ok((extension, bytes))
+}
+
+/// Fails unless the logo decodes as the image its data URI declares, so a
+/// broken logo is found on load rather than on every export.
+fn check_image(extension: &str, bytes: Vec<u8>) -> Result<(), String> {
+    use typst::{
+        foundations::Bytes,
+        visualize::{ExchangeFormat, RasterImage, SvgImage},
+    };
+    let data = Bytes::new(bytes);
+    let decoded = match extension {
+        "png" => RasterImage::plain(data, ExchangeFormat::Png).map(drop),
+        "jpg" => RasterImage::plain(data, ExchangeFormat::Jpg).map(drop),
+        _ => SvgImage::new(data).map(drop),
+    };
+    decoded.map_err(|error| format!("the logo is not a readable {extension} image: {error}"))
 }
 
 /// Collects the problems of a template found without data.
@@ -573,7 +591,8 @@ impl Walker<'_> {
         true
     }
 
-    /// Fails once the render runs past its deadline; loops check it per item.
+    /// Fails once the render runs past its deadline. Every text and
+    /// expression checks it, and loops check it per item.
     fn check_deadline(&self) -> BlockResult<()> {
         if Instant::now() > self.deadline {
             return Err(TIMEOUT_MESSAGE.to_owned());
@@ -582,6 +601,7 @@ impl Walker<'_> {
     }
 
     fn text(&self, source: &str, ctx: &Value) -> BlockResult<String> {
+        self.check_deadline()?;
         if is_literal(source) {
             return Ok(source.to_owned());
         }
@@ -601,6 +621,7 @@ impl Walker<'_> {
     }
 
     fn eval(&self, source: &str, ctx: &Value) -> BlockResult<Value> {
+        self.check_deadline()?;
         let expression = self
             .engine
             .env
@@ -642,17 +663,21 @@ impl Walker<'_> {
         Ok(with_vars(ctx, values))
     }
 
-    fn items(&self, source: &str, ctx: &Value) -> BlockResult<Vec<Value>> {
+    /// The items of a list, the first `take` of them when given. A list
+    /// over `max_rows` fails unless `take` keeps it within the limit.
+    fn items(&self, source: &str, ctx: &Value, take: Option<usize>) -> BlockResult<Vec<Value>> {
         let value = self.eval(source, ctx)?;
         if matches!(value.kind(), ValueKind::Undefined | ValueKind::None) {
             return Ok(Vec::new());
         }
         let max = self.engine.limits.max_rows;
-        let items: Vec<Value> = value
+        let iter = value
             .try_iter()
-            .map_err(|_| format!("{} is not a list", expression_source(source)))?
-            .take(max + 1)
-            .collect();
+            .map_err(|_| format!("{} is not a list", expression_source(source)))?;
+        if let Some(take) = take.filter(|take| *take <= max) {
+            return Ok(iter.take(take).collect());
+        }
+        let items: Vec<Value> = iter.take(max + 1).collect();
         if items.len() > max {
             return Err(format!(
                 "{} has more than {max} items",
@@ -671,7 +696,7 @@ impl Walker<'_> {
         let (name, expression) = parse_for_each(source)
             .ok_or_else(|| "forEach must read `name in expression`".to_owned())?;
         Ok(self
-            .items(expression, ctx)?
+            .items(expression, ctx, None)?
             .into_iter()
             .map(|item| with_var(ctx, name, item))
             .collect())
@@ -707,13 +732,17 @@ impl Walker<'_> {
                     }
                 }
                 Err(message) => {
-                    if message == TIMEOUT_MESSAGE {
+                    let timeout = message == TIMEOUT_MESSAGE;
+                    if timeout {
                         self.stopped = true;
                     }
-                    out.push(ReportBlock::Error {
-                        message,
-                        path: at.clone(),
-                    });
+                    // Error blocks count as blocks; the timeout marks the end.
+                    if timeout || self.admit() {
+                        out.push(ReportBlock::Error {
+                            message,
+                            path: at.clone(),
+                        });
+                    }
                 }
             }
             if self.over_limit && !self.stopped {
@@ -813,11 +842,13 @@ impl Walker<'_> {
                 let max = self.engine.limits.max_rows;
                 let mut table_rows = Vec::new();
                 for scope in self.scopes(for_each, ctx)? {
-                    for item in self.items(rows, &scope)? {
+                    // Rows past the limit are neither read nor counted.
+                    let remaining = limit.map(|limit| limit.saturating_sub(table_rows.len()));
+                    if remaining == Some(0) {
+                        break;
+                    }
+                    for item in self.items(rows, &scope, remaining)? {
                         self.check_deadline()?;
-                        if limit.is_some_and(|limit| table_rows.len() >= limit) {
-                            break;
-                        }
                         if table_rows.len() >= max {
                             return Err(format!("the table has more than {max} rows"));
                         }

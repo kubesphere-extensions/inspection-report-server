@@ -252,9 +252,9 @@ blocks:
     assert!(
         matches!(&document.blocks[0], ReportBlock::Error { message, .. } if message.contains("more than 2"))
     );
-    // Two sections and the first heading fit; the error marks where the
-    // report stops, inside the second section.
-    assert_eq!(count_blocks(&document.blocks), 3, "{:?}", document.blocks);
+    // The table's error, the first section and its heading fit; the error
+    // marks where the report stops, at the second section.
+    assert_eq!(count_blocks(&document.blocks), 2, "{:?}", document.blocks);
     assert!(
         errors(&document.blocks)
             .iter()
@@ -463,4 +463,126 @@ fn checks_paper_names_with_typst() {
     assert!(issues("us-letter").is_empty());
     assert!(issues("A4").is_empty());
     assert_eq!(issues("letter")[0].path, "pdf.paper");
+}
+
+#[test]
+fn counts_error_blocks_toward_the_limit() {
+    let engine = Engine::new(Limits {
+        max_blocks: 3,
+        ..Limits::default()
+    });
+    let blocks = "  - { kind: heading, text: \"{{ 1 + 'a' }}\" }\n".repeat(10);
+    let document = render(
+        &engine,
+        &format!("schemaVersion: 1\ndefaultLanguage: en\ntitle: R\nblocks:\n{blocks}"),
+        &context(Scope::Platform),
+    );
+    // Three failing blocks, then the mark of the limit.
+    assert_eq!(document.blocks.len(), 4, "{:?}", document.blocks);
+    assert!(errors(&document.blocks)[3].contains("more than 3 blocks"));
+}
+
+#[test]
+fn reads_table_rows_up_to_the_limit() {
+    let engine = Engine::new(Limits {
+        max_rows: 3,
+        ..Limits::default()
+    });
+    // The first list is longer than max_rows, and the second one would fail
+    // the same way if the table read it after reaching its limit.
+    let document = render(
+        &engine,
+        r#"
+schemaVersion: 1
+defaultLanguage: en
+title: R
+blocks:
+  - kind: table
+    forEach: i in range(2)
+    rows: "range(10)"
+    limit: 2
+    columns: [ { title: A, value: "{{ i }}-{{ row }}" } ]
+"#,
+        &context(Scope::Platform),
+    );
+    let ReportBlock::Table { table, .. } = &document.blocks[0] else {
+        panic!("{:?}", document.blocks);
+    };
+    let cells: Vec<_> = table.rows.iter().map(|row| row[0].clone()).collect();
+    assert_eq!(
+        cells,
+        [
+            ReportText::Plain("0-0".into()),
+            ReportText::Plain("0-1".into())
+        ]
+    );
+}
+
+#[test]
+fn checks_the_deadline_on_every_expression() {
+    let engine = Engine::new(Limits {
+        timeout: std::time::Duration::from_millis(50),
+        ..Limits::default()
+    });
+    let started = std::time::Instant::now();
+    // Every item reads an empty list slowly, so no row checks the deadline.
+    let document = render(
+        &engine,
+        r#"
+schemaVersion: 1
+defaultLanguage: en
+title: R
+blocks:
+  - kind: table
+    forEach: i in range(5000)
+    rows: "range(1, 50000) | reject | list"
+    columns: [ { title: A, value: "{{ row }}" } ]
+"#,
+        &context(Scope::Platform),
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(errors(&document.blocks)[0].contains("took too long"));
+}
+
+#[test]
+fn writes_paper_names_as_typst_reads_them() {
+    let engine = Engine::new(Limits::default());
+    let document = render(
+        &engine,
+        "schemaVersion: 1\ndefaultLanguage: en\ntitle: R\npdf: { paper: A4 }\nblocks: []\n",
+        &context(Scope::Platform),
+    );
+    assert_eq!(document.pdf.paper, "a4");
+}
+
+#[test]
+fn checks_that_the_logo_is_an_image() {
+    use base64::Engine as _;
+    let engine = Engine::new(Limits::default());
+    let issues = |uri: String| {
+        let template = parse(
+            &format!("schemaVersion: 1\ndefaultLanguage: en\ntitle: R\npdf: {{ logo: \"{uri}\" }}\nblocks: []\n"),
+            1 << 20,
+        )
+        .unwrap();
+        engine.validate(&template)
+    };
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    assert!(issues(format!("data:image/png;base64,{PNG}")).is_empty());
+
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap();
+    let truncated = issues(format!("data:image/png;base64,{}", encode(&png[..30])));
+    assert_eq!(truncated[0].path, "pdf.logo", "{truncated:?}");
+    let not_svg = issues(format!(
+        "data:image/svg+xml;base64,{}",
+        encode(b"<html>not an image</html>")
+    ));
+    assert_eq!(not_svg[0].path, "pdf.logo", "{not_svg:?}");
 }

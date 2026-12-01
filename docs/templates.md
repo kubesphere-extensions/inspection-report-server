@@ -71,6 +71,7 @@ curl "$SERVER/api/v1/tasks/<record>/context?scope=platform" -H "Authorization: B
 - `forEach: name in expression` 对每一项重复：`section` 每项生成一个分组，`table` 把各项的行依次合并成一张表，`lines` 每项一行。
 - `vars` 在每一项的作用域中求值（`section` 在 `when` 之前，`table` 在每一行的列之前）。
 - 表格的列有 `title`、`value` 和可选的 `alert`（为真时单元格标为异常）。行变量之外还有 `rowIndex`。
+- 表格的 `limit` 是整张表的行数上限：达到后不再读取其余的行，因此 `rows` 超过行数上限时，只要 `limit` 不超过上限就不会出错。
 - `section` 的 `cluster` 标明分组对应的集群，控制台据此提供集群选择。
 
 ## 数据上下文
@@ -120,12 +121,12 @@ Prometheus 样本：`labels`、`value`（数值，无法解析时为空）、`ra
 | `datetime(format, tz=...)`            | `task.startTime \| datetime('%Y-%m-%d')` | 按 `timezone` 换算 |
 | `duration`                            | `3723 \| duration`                       | `1h 2m 3s`         |
 
-`percent`、`fixed`、`quantity` 对缺失值输出 `-`，对非数字文本原样输出。MiniJinja 自带的 `sort`、`selectattr`、`rejectattr`、`map`、`groupby`、`sum`、`max`、`min`、`length`、`join`、`default` 等均可使用。
+`percent`、`fixed`、`quantity` 对缺失值输出 `-`，对非数字文本原样输出。`digits` 为 0 到 100；`datetime` 使用 [chrono 的格式](https://docs.rs/chrono/latest/chrono/format/strftime/index.html)。参数不合法时积木显示为错误积木。MiniJinja 自带的 `sort`、`selectattr`、`rejectattr`、`map`、`groupby`、`sum`、`max`、`min`、`length`、`join`、`default` 等均可使用。
 
 ## PDF
 
-`pdf` 的字段：`paper`（Typst 纸张名，默认 `a4`）、`primaryColor`（`#rrggbb`，用于标题）、`organization`、`header`、`footer`（文本字段）、`logo`（base64 的 PNG、JPEG 或 SVG data URI，默认上限 512 KiB）、`cover`（封面）、`toc`（目录）、`font`（字体族名，如 `Noto Sans CJK SC`）。`paper` 必须是 Typst 支持的纸张名，否则模板无法保存。`font` 只能使用镜像中已有的字体，排在内置字体之前，缺字时由内置字体补足。
+`pdf` 的字段：`paper`（Typst 纸张名，默认 `a4`）、`primaryColor`（`#rrggbb`，用于标题）、`organization`、`header`、`footer`（文本字段）、`logo`（base64 的 PNG、JPEG 或 SVG data URI，默认上限 512 KiB）、`cover`（封面）、`toc`（目录）、`font`（字体族名，如 `Noto Sans CJK SC`）。`paper` 必须是 Typst 支持的纸张名（不区分大小写），`logo` 必须能按声明的格式解码，否则模板无法保存。`font` 只能使用镜像中已有的字体，排在内置字体之前，缺字时由内置字体补足。
 
 ## 限制
 
-每次渲染默认限时 5 秒，每个表达式有执行预算，整份报告最多 2000 个积木（分组本身也计数），每张表与每个 `forEach` 最多 5000 项，`product` 的结果同样最多 5000 对，模板不超过 1 MiB。超出限制或求值出错的积木显示为错误积木，其余照常渲染。
+每次渲染默认限时 5 秒，每个表达式有执行预算，整份报告最多 2000 个积木（分组本身也计数），每张表与每个 `forEach` 最多 5000 项，`product` 的结果同样最多 5000 对，模板不超过 1 MiB。超出限制或求值出错的积木显示为错误积木（错误积木同样计入积木数），其余照常渲染。

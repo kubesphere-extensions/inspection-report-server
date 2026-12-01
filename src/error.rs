@@ -42,6 +42,10 @@ pub enum Error {
     #[snafu(display("inspection record {name} has not finished"))]
     NotFinished { name: String },
 
+    /// No cluster's results could be read, so a PDF would be empty.
+    #[snafu(display("no cluster of inspection record {name} has results to export"))]
+    NothingToExport { name: String },
+
     /// The inspection API answered with an error, or could not be reached.
     #[snafu(display("{message}"))]
     Upstream { status: u16, message: String },
@@ -89,7 +93,9 @@ impl Error {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_REQUEST)
             }
             Error::TemplateNotFound { .. } => StatusCode::NOT_FOUND,
-            Error::TemplateReadOnly { .. } | Error::NotFinished { .. } => StatusCode::CONFLICT,
+            Error::TemplateReadOnly { .. }
+            | Error::NotFinished { .. }
+            | Error::NothingToExport { .. } => StatusCode::CONFLICT,
             // Pass on what the inspection API decided, such as 403, 404 or 503.
             Error::Upstream { status, .. } => {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)

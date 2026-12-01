@@ -418,13 +418,16 @@ fn collect_findings(data: &ClusterData, findings: &mut Vec<Finding>) {
         ));
     }
     for item in items(&data.node_info).iter().filter(|item| asserted(item)) {
+        // KubeEye tags the field `json:",inline"`, which Go's encoding/json
+        // ignores on a named field, so the type and mount sit in an object.
+        let resources = item.get("ResourcesType").unwrap_or(&Value::Null);
         findings.push(finding(
             "nodeinfo",
             item,
             str_field(item, "value"),
             &[
-                ("resourcesType", str_field(item, "type")),
-                ("mount", str_field(item, "mount")),
+                ("resourcesType", str_field(resources, "type")),
+                ("mount", str_field(resources, "mount")),
             ],
         ));
     }
@@ -496,7 +499,11 @@ mod tests {
                             { "name": "node_load_15", "rule": "q", "level": "warning",
                               "result": "{\"node\"=\"n2\", \"value\"=\"0.5\"}" }
                         ],
-                        "sysctlResult": [ { "name": "vm.swappiness", "nodeName": "n1", "value": "60", "assert": true } ]
+                        "sysctlResult": [ { "name": "vm.swappiness", "nodeName": "n1", "value": "60", "assert": true } ],
+                        "nodeInfo": [
+                            { "name": "disk", "assert": true, "level": "warning", "nodeName": "n1", "value": "91%",
+                              "ResourcesType": { "mount": "/var", "type": "filesystem" } }
+                        ]
                     }
                 })),
             },
@@ -532,7 +539,10 @@ mod tests {
         assert_eq!(context.plan.name, "plan-1");
 
         let kinds: Vec<_> = context.findings.iter().map(|f| f.kind.as_str()).collect();
-        assert_eq!(kinds, ["promQL", "sysctl"]);
+        assert_eq!(kinds, ["promQL", "sysctl", "nodeinfo"]);
         assert_eq!(context.findings[0].node.as_deref(), Some("n1"));
+        let node = &context.findings[2];
+        assert_eq!(node.details["resourcesType"], "filesystem");
+        assert_eq!(node.details["mount"], "/var");
     }
 }

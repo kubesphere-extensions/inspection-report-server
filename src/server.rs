@@ -216,13 +216,15 @@ async fn render(
     }
 }
 
+/// The report of a record, and whether any cluster's results were read
+/// into it.
 async fn report(
     state: &AppState,
     request: &Request_<'_>,
-    name: &str,
+    task: &TaskDto,
+    plan: Option<&PlanDto>,
     template: Option<&str>,
-) -> Result<(TaskDto, Arc<ReportDocument>)> {
-    let (task, plan) = read_record(state, request, name).await?;
+) -> Result<(Arc<ReportDocument>, bool)> {
     let Selection {
         template: selected,
         reference,
@@ -230,15 +232,16 @@ async fn report(
         notices,
     } = state.registry.select(
         template,
-        plan.as_ref().and_then(PlanDto::report_template),
+        plan.and_then(PlanDto::report_template),
         &request.lang,
     )?;
     let key = CacheKey {
         scope: request.scope.clone(),
-        task: name.to_owned(),
+        task: task.metadata.name.clone(),
         task_uid: task.metadata.uid.clone().unwrap_or_default(),
         template: reference.name.clone(),
         template_version: version,
+        plan_version: plan.map(|plan| plan.metadata.resource_version.clone().unwrap_or_default()),
         lang: request.lang.clone(),
         timezone: request.timezone.clone(),
     };
@@ -250,34 +253,50 @@ async fn report(
     } else {
         None
     };
-    let document = match cached {
-        Some(document) => document,
+    let (document, readable) = match cached {
+        // Only documents with every cluster read are cached.
+        Some(document) => (document, true),
         None => {
-            let context = data_context(state, request, &task, plan.as_ref()).await?;
+            let context = data_context(state, request, task, plan).await?;
+            let read = context
+                .clusters
+                .iter()
+                .filter(|cluster| cluster.error.is_none())
+                .count();
+            let complete = read > 0 && read == context.clusters.len();
             let document = Arc::new(render(state, selected, reference, Vec::new(), context).await?);
-            if finished {
+            // A cluster that failed to report may answer on the next read.
+            if finished && complete {
                 state.cache.put(key, document.clone()).await;
             }
-            document
+            (document, read > 0)
         }
     };
     if notices.is_empty() {
-        return Ok((task, document));
+        return Ok((document, readable));
     }
     let mut document = ReportDocument::clone(&document);
     document.notices.splice(0..0, notices);
-    Ok((task, Arc::new(document)))
+    Ok((Arc::new(document), readable))
 }
 
 async fn get_report(
     State(state): State<Shared>,
     headers: HeaderMap,
-    Path(task): Path<String>,
+    Path(name): Path<String>,
     JsonQuery(query): JsonQuery<RecordQuery>,
 ) -> Result<Json<Arc<ReportDocument>>> {
     let auth = authorization(&headers)?;
     let request = request(&auth, &query, None)?;
-    let (_, document) = report(&state, &request, &task, query.template.as_deref()).await?;
+    let (task, plan) = read_record(&state, &request, &name).await?;
+    let (document, _) = report(
+        &state,
+        &request,
+        &task,
+        plan.as_ref(),
+        query.template.as_deref(),
+    )
+    .await?;
     Ok(Json(document))
 }
 
@@ -305,9 +324,13 @@ async fn export_report(
     }
     let request = request(&auth, &query, body.lang.as_deref())?;
     let template = body.template.as_deref().or(query.template.as_deref());
-    let (record, document) = report(&state, &request, &task, template).await?;
+    let (record, plan) = read_record(&state, &request, &task).await?;
     if !record.is_finished() {
         return Err(Error::NotFinished { name: task });
+    }
+    let (document, readable) = report(&state, &request, &record, plan.as_ref(), template).await?;
+    if !readable {
+        return Err(Error::NothingToExport { name: task });
     }
     let renderer = state.pdf.clone();
     let pdf_name = name.clone();

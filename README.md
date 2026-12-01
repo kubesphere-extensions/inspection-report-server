@@ -37,15 +37,15 @@ APP_TEMPLATES__DIR=./examples/templates APP_NEXUS__URL=http://localhost:9090 car
 
 所有 `/api/v1` 请求必须带 `Authorization`，报告服务以调用者身份访问 Nexus 巡检 API，自身不做授权。报告类请求接受 `scope=platform|cluster`（集群巡检另需 `tenant`、`region`）、`lang`、`tz` 与可选的 `template`。
 
-| 接口                                      | 用途                                                   |
-| ----------------------------------------- | ------------------------------------------------------ |
-| `GET /api/v1/tasks/{task}/report`         | 报告文档 `ReportDocument`                              |
-| `POST /api/v1/tasks/{task}/report/export` | 请求体 `{ name, lang?, template? }`，返回 PDF          |
-| `GET /api/v1/tasks/{task}/context`        | 记录的数据上下文                                       |
-| `GET /api/v1/templates`                   | 模板列表与状态                                         |
-| `GET /api/v1/templates/{name}`            | 模板内容                                               |
-| `POST /api/v1/previews`                   | 请求体 `{ template, task, lang? }`，用未保存的模板试算 |
-| `GET /healthz`、`GET /readyz`             | 存活与就绪（模板加载完成后就绪）                       |
+| 接口                                      | 用途                                                            |
+| ----------------------------------------- | --------------------------------------------------------------- |
+| `GET /api/v1/tasks/{task}/report`         | 报告文档 `ReportDocument`                                       |
+| `POST /api/v1/tasks/{task}/report/export` | 请求体 `{ name, lang?, template? }`，返回以 `name` 为标题的 PDF |
+| `GET /api/v1/tasks/{task}/context`        | 记录的数据上下文                                                |
+| `GET /api/v1/templates`                   | 模板列表与状态                                                  |
+| `GET /api/v1/templates/{name}`            | 模板内容                                                        |
+| `POST /api/v1/previews`                   | 请求体 `{ template, task, lang? }`，用未保存的模板试算          |
+| `GET /healthz`、`GET /readyz`             | 存活与就绪（模板加载完成后就绪）                                |
 
 ## 部署要点
 

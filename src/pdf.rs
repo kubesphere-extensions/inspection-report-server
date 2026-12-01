@@ -301,7 +301,9 @@ fn render_block(block: &ReportBlock, out: &mut Vec<String>) {
     }
 }
 
-/// Typst source of a report; `logo` is the virtual path of its logo.
+/// Typst source of a report; `logo` is the virtual path of its logo. The
+/// name the user exported the report under is its title, as the console's
+/// export was; the template's title is only the default name.
 pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -> String {
     let (lang, region) = typst_language(&document.language);
     let pdf = &document.pdf;
@@ -355,7 +357,7 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
         cover.push(format!(
             "#align(center, text(font: fonts.sans, size: 26pt, fill: rgb({}), {}))",
             typst_string(accent),
-            typst_string(&document.title)
+            typst_string(name)
         ));
         cover.push("#v(1em)".into());
         for subtitle in &document.subtitles {
@@ -384,7 +386,7 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
         parts.push("#outline(depth: 2)\n#pagebreak()".into());
     }
     if !pdf.cover {
-        parts.push(format!("#report-title({})", typst_string(&document.title)));
+        parts.push(format!("#report-title({})", typst_string(name)));
         for subtitle in &document.subtitles {
             parts.push(format!("#text({})\n", typst_string(subtitle)));
         }
@@ -462,13 +464,20 @@ mod tests {
             typst_string("a\"b\\c\nd\te\u{1}"),
             "\"a\\\"b\\\\c\\nd    e\\u{0001}\""
         );
-        let source = typst_source(&sample_document(), "report", None);
-        assert!(source.contains("#report-title") || source.contains("#page(header: none"));
+        let source = typst_source(&sample_document(), "December audit", None);
+        assert!(source.contains(
+            "text(font: fonts.sans, size: 26pt, fill: rgb(\"#242e42\"), \"December audit\")"
+        ));
+        assert!(!source.contains("巡检报告 #1"));
         assert!(source.contains("\"资源 // [x]\""));
         assert!(source.contains("alert(\"异常\")"));
         assert!(source.contains("#render-error(\"boom\", \"blocks[2]\")"));
 
         let mut document = sample_document();
+        document.pdf.cover = false;
+        let source = typst_source(&document, "December audit", None);
+        assert!(source.contains("#report-title(\"December audit\")"));
+
         document.pdf.font = Some("Noto Sans CJK SC".into());
         let source = typst_source(&document, "report", None);
         assert!(source.contains("#let fonts = (serif: (\"Noto Sans CJK SC\", \"Times New Roman\""));

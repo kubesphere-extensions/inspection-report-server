@@ -14,6 +14,10 @@ use crate::error::{Error, Result};
 /// Annotation of an inspection task naming its report template.
 pub const REPORT_TEMPLATE_ANNOTATION: &str = "inspection.nexus.kubesphere.io/report-template";
 
+/// Label KubeEye puts on a record naming its inspection task; the console
+/// reads it when the record has no `spec.plan`.
+pub const PLAN_NAME_LABEL: &str = "kubeeye.kubesphere.io/plan-name";
+
 const INSPECTION_API: &str = "kapis/inspection.nexus.kubesphere.io/v1alpha1/services/inspection";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, Default)]
@@ -77,6 +81,8 @@ pub struct ObjectMeta {
     #[serde(default)]
     pub resource_version: Option<String>,
     #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
     pub annotations: BTreeMap<String, String>,
 }
 
@@ -115,6 +121,8 @@ impl TaskDto {
         self.spec
             .as_ref()
             .and_then(|spec| spec.plan.clone())
+            .filter(|plan| !plan.is_empty())
+            .or_else(|| self.metadata.labels.get(PLAN_NAME_LABEL).cloned())
             .unwrap_or_default()
     }
 

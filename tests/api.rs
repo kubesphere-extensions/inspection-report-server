@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -18,8 +18,8 @@ use inspection_report_server::{
     engine::{Engine, Limits},
     error::{Error, Result},
     nexus::{
-        ClusterResultDto, InspectionSource, ObjectMeta, PlanDto, REPORT_TEMPLATE_ANNOTATION,
-        ScopeParams, TaskDto, TaskSpec, TaskStatus,
+        ClusterResultDto, InspectionSource, ObjectMeta, PLAN_NAME_LABEL, PlanDto,
+        REPORT_TEMPLATE_ANNOTATION, ScopeParams, TaskDto, TaskSpec, TaskStatus,
     },
     pdf::PdfRenderer,
     server::{AppState, router},
@@ -31,7 +31,9 @@ use tower::ServiceExt;
 #[derive(Default)]
 struct Fake {
     tasks: HashMap<String, TaskDto>,
-    plans: HashMap<String, PlanDto>,
+    plans: Mutex<HashMap<String, PlanDto>>,
+    /// Results of a record other than the one healthy `host` cluster.
+    results: HashMap<String, Vec<ClusterResultDto>>,
     result_reads: AtomicUsize,
 }
 
@@ -69,12 +71,25 @@ impl Fake {
                 .annotations
                 .insert(REPORT_TEMPLATE_ANNOTATION.into(), template.into());
         }
-        self.plans.insert(
+        self.plans.get_mut().unwrap().insert(
             name.into(),
             PlanDto {
                 metadata,
                 spec: json!({}),
             },
+        );
+        self
+    }
+
+    /// A record whose clusters all failed to report.
+    fn failing(mut self, task: &str) -> Self {
+        self.results.insert(
+            task.into(),
+            vec![ClusterResultDto {
+                cluster: "host".into(),
+                error: Some("member cluster unreachable".into()),
+                ..Default::default()
+            }],
         );
         self
     }
@@ -104,17 +119,20 @@ impl InspectionSource for Fake {
         _: &'a ScopeParams,
         name: &'a str,
     ) -> BoxFuture<'a, Result<Option<PlanDto>>> {
-        Box::pin(async move { Ok(self.plans.get(name).cloned()) })
+        Box::pin(async move { Ok(self.plans.lock().unwrap().get(name).cloned()) })
     }
 
     fn results<'a>(
         &'a self,
         _: &'a str,
         _: &'a ScopeParams,
-        _: &'a str,
+        name: &'a str,
     ) -> BoxFuture<'a, Result<Vec<ClusterResultDto>>> {
         Box::pin(async move {
             self.result_reads.fetch_add(1, Ordering::SeqCst);
+            if let Some(results) = self.results.get(name) {
+                return Ok(results.clone());
+            }
             Ok(vec![ClusterResultDto {
                 cluster: "host".into(),
                 result: Some(json!({
@@ -301,11 +319,71 @@ async fn caches_finished_records_only() {
 }
 
 #[tokio::test]
+async fn reads_again_after_a_failure_or_a_change_of_plan() {
+    let fake = Fake::default()
+        .with_task("done", "p", "Succeeded")
+        .with_plan("p", None)
+        .with_task("down", "p", "Succeeded")
+        .failing("down");
+    let (app, fake) = app(fake);
+    let reads = || fake.result_reads.load(Ordering::SeqCst);
+
+    // A cluster that failed may report next time, so the report is not kept.
+    for _ in 0..2 {
+        let (status, body, _) = call(&app, "GET", "/api/v1/tasks/down/report", AUTH, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&body)["failedClusters"], json!(["host"]));
+    }
+    assert_eq!(reads(), 2);
+
+    call(&app, "GET", "/api/v1/tasks/done/report", AUTH, None).await;
+    call(&app, "GET", "/api/v1/tasks/done/report", AUTH, None).await;
+    assert_eq!(reads(), 3);
+    // Templates read the inspection task, so a changed task is a new report.
+    fake.plans
+        .lock()
+        .unwrap()
+        .get_mut("p")
+        .unwrap()
+        .metadata
+        .resource_version = Some("2".into());
+    call(&app, "GET", "/api/v1/tasks/done/report", AUTH, None).await;
+    assert_eq!(reads(), 4);
+}
+
+#[tokio::test]
+async fn finds_the_inspection_task_by_label() {
+    let mut fake = Fake::default().with_plan("p-custom", Some("custom"));
+    let mut task = TaskDto {
+        metadata: ObjectMeta {
+            name: "labeled".into(),
+            ..Default::default()
+        },
+        status: Some(TaskStatus {
+            phase: Some("Succeeded".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    task.metadata
+        .labels
+        .insert(PLAN_NAME_LABEL.into(), "p-custom".into());
+    fake.tasks.insert("labeled".into(), task);
+    let (app, _) = app(fake);
+    let (_, body, _) = call(&app, "GET", "/api/v1/tasks/labeled/report", AUTH, None).await;
+    let document = json_of(&body);
+    assert_eq!(document["template"]["name"], "custom");
+    assert_eq!(document["title"], "Custom labeled");
+}
+
+#[tokio::test]
 async fn exports_finished_records_as_pdf() {
     let fake = Fake::default()
         .with_task("done", "p", "Succeeded")
-        .with_task("busy", "p", "Running");
-    let (app, _) = app(fake);
+        .with_task("busy", "p", "Running")
+        .with_task("down", "p", "Succeeded")
+        .failing("down");
+    let (app, fake) = app(fake);
     let (status, body, headers) = call(
         &app,
         "POST",
@@ -333,6 +411,24 @@ async fn exports_finished_records_as_pdf() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+    // The running record is refused before its results are read.
+    assert_eq!(fake.result_reads.load(Ordering::SeqCst), 1);
+
+    let (status, body, _) = call(
+        &app,
+        "POST",
+        "/api/v1/tasks/down/report/export",
+        AUTH,
+        Some(json!({ "name": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        json_of(&body)["message"]
+            .as_str()
+            .unwrap()
+            .contains("no cluster")
+    );
 
     let (status, _, _) = call(
         &app,

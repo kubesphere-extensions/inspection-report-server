@@ -1,6 +1,8 @@
 //! Filters templates use to format values. `percent`, `fixed` and
 //! `quantity` keep the units and rounding of the reports the console built.
 
+use std::fmt::Write as _;
+
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use minijinja::{
     Environment, Error, ErrorKind, State, Value,
@@ -76,36 +78,53 @@ fn num(value: Value) -> Value {
 
 /// A ratio as a percentage: `0.5321 | percent` is `53.21%`. A missing
 /// value is `-`; text that is not a number stays as it is.
-fn percent(value: Value, digits: Option<usize>) -> Value {
+fn percent(value: Value, digits: Option<usize>) -> Result<Value, Error> {
+    let digits = precision(digits)?;
     if is_blank(&value) {
-        return Value::from("-");
+        return Ok(Value::from("-"));
     }
-    match to_number(&value) {
-        Some(ratio) => Value::from(format!(
-            "{}%",
-            js_to_fixed(ratio * 100.0, digits.unwrap_or(2))
-        )),
+    Ok(match to_number(&value) {
+        Some(ratio) => Value::from(format!("{}%", js_to_fixed(ratio * 100.0, digits))),
         None => value,
+    })
+}
+
+/// Decimals of `percent` and `fixed`: 2 by default, at most 100 as
+/// JavaScript's `toFixed` allows.
+fn precision(digits: Option<usize>) -> Result<usize, Error> {
+    match digits {
+        None => Ok(2),
+        Some(digits) if digits <= 100 => Ok(digits),
+        Some(digits) => Err(Error::new(
+            ErrorKind::InvalidOperation,
+            format!("digits must be from 0 to 100, not {digits}"),
+        )),
     }
 }
 
 /// A number scaled by `scale`, with `digits` decimals unless it is whole,
 /// and a `suffix`: `0.0123 | fixed(2, 1000)` is `12.30`.
-fn fixed(value: Value, digits: Option<usize>, scale: Option<f64>, suffix: Option<String>) -> Value {
+fn fixed(
+    value: Value,
+    digits: Option<usize>,
+    scale: Option<f64>,
+    suffix: Option<String>,
+) -> Result<Value, Error> {
+    let digits = precision(digits)?;
     if is_blank(&value) {
-        return Value::from("-");
+        return Ok(Value::from("-"));
     }
     let Some(amount) = to_number(&value) else {
-        return value;
+        return Ok(value);
     };
     let scaled = amount * scale.unwrap_or(1.0);
     let suffix = suffix.unwrap_or_default();
     let text = if scaled.fract() == 0.0 {
         js_number(scaled)
     } else {
-        js_to_fixed(scaled, digits.unwrap_or(2))
+        js_to_fixed(scaled, digits)
     };
-    Value::from(format!("{text}{suffix}"))
+    Ok(Value::from(format!("{text}{suffix}")))
 }
 
 /// Three decimals at most, as `Number(x.toFixed(3))` in JavaScript.
@@ -228,9 +247,15 @@ fn datetime(
         })?,
     };
     let format = format.unwrap_or_else(|| "%Y-%m-%d %H:%M:%S".to_owned());
-    Ok(Value::from(
-        time.with_timezone(&offset).format(&format).to_string(),
-    ))
+    // `to_string` would panic on a format chrono does not know.
+    let mut text = String::new();
+    write!(text, "{}", time.with_timezone(&offset).format(&format)).map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidOperation,
+            format!("{format} is not a time format"),
+        )
+    })?;
+    Ok(Value::from(text))
 }
 
 fn unix_time(seconds: f64) -> Option<DateTime<Utc>> {
@@ -333,6 +358,23 @@ mod tests {
         );
         assert_eq!(render("{{ size | bytes }}", ctx.clone()), "1.5 KiB");
         assert_eq!(render("{{ secs | duration }}", ctx), "1h 2m 3s");
+    }
+
+    #[test]
+    fn rejects_bad_arguments_as_template_errors() {
+        let mut env = Environment::new();
+        register(&mut env);
+        let ctx = context! { time => "2026-11-30T20:30:00Z", ratio => 0.5 };
+        for source in [
+            "{{ time | datetime('%Q') }}",
+            "{{ ratio | percent(101) }}",
+            "{{ ratio | fixed(1000000000) }}",
+        ] {
+            let error = env.render_str(source, ctx.clone()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidOperation, "{source}");
+        }
+        // `50.` and 100 decimals and `%`.
+        assert_eq!(render("{{ ratio | percent(100) }}", ctx).len(), 104);
     }
 
     #[test]
