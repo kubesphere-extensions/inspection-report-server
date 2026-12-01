@@ -1,0 +1,537 @@
+{
+  "$defs": {
+    "BlockTemplate": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Groups blocks; with `forEach` it repeats them for each item.",
+          "properties": {
+            "blocks": {
+              "items": {
+                "$ref": "#/$defs/BlockTemplate"
+              },
+              "type": "array"
+            },
+            "cluster": {
+              "default": null,
+              "description": "Cluster the section reports on (text), so the page can offer a cluster selection.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "forEach": {
+              "default": null,
+              "description": "`name in expression`, such as `cluster in clusters`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "section",
+              "type": "string"
+            },
+            "level": {
+              "$ref": "#/$defs/Level",
+              "default": 1
+            },
+            "pdfOnly": {
+              "default": false,
+              "type": "boolean"
+            },
+            "title": {
+              "default": null,
+              "description": "Heading of the section (text).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "vars": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "description": "Evaluated for each item, before `when`.",
+              "type": "object"
+            },
+            "when": {
+              "default": null,
+              "description": "Expression; the block renders only when it is true.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "blocks"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "heading",
+              "type": "string"
+            },
+            "level": {
+              "$ref": "#/$defs/Level",
+              "default": 1
+            },
+            "pdfOnly": {
+              "default": false,
+              "type": "boolean"
+            },
+            "text": {
+              "description": "Text.",
+              "type": "string"
+            },
+            "when": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "as": {
+              "default": "row",
+              "description": "Name of the current row in column expressions.",
+              "type": "string"
+            },
+            "columns": {
+              "items": {
+                "$ref": "#/$defs/ColumnTemplate"
+              },
+              "type": "array"
+            },
+            "emptyText": {
+              "default": null,
+              "description": "Text shown for a table without rows.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "forEach": {
+              "default": null,
+              "description": "`name in expression`; the rows of each item follow one another.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "table",
+              "type": "string"
+            },
+            "level": {
+              "$ref": "#/$defs/Level",
+              "default": 1
+            },
+            "limit": {
+              "default": null,
+              "description": "Keeps the first rows only.",
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "pdfOnly": {
+              "default": false,
+              "type": "boolean"
+            },
+            "rows": {
+              "description": "Expression giving the list of rows.",
+              "type": "string"
+            },
+            "title": {
+              "default": null,
+              "description": "Text.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "vars": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "description": "Evaluated for each row, before the columns.",
+              "type": "object"
+            },
+            "when": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "rows",
+            "columns"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "lines",
+              "type": "string"
+            },
+            "lines": {
+              "items": {
+                "$ref": "#/$defs/LineTemplate"
+              },
+              "type": "array"
+            },
+            "pdfOnly": {
+              "default": false,
+              "type": "boolean"
+            },
+            "when": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "lines"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/DescriptionTemplate"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "descriptions",
+              "type": "string"
+            },
+            "pdfOnly": {
+              "default": false,
+              "type": "boolean"
+            },
+            "when": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "items"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ColumnTemplate": {
+      "additionalProperties": false,
+      "properties": {
+        "alert": {
+          "default": null,
+          "description": "Expression; a true value marks the cell abnormal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "Text.",
+          "type": "string"
+        },
+        "value": {
+          "description": "Text of the cell.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "value"
+      ],
+      "type": "object"
+    },
+    "DescriptionTemplate": {
+      "additionalProperties": false,
+      "properties": {
+        "alert": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "Text.",
+          "type": "string"
+        },
+        "value": {
+          "description": "Text.",
+          "type": "string"
+        },
+        "when": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "label",
+        "value"
+      ],
+      "type": "object"
+    },
+    "Level": {
+      "anyOf": [
+        {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "string"
+        }
+      ],
+      "description": "A heading level: 1 or 2, or an expression giving one."
+    },
+    "LineTemplate": {
+      "additionalProperties": false,
+      "properties": {
+        "forEach": {
+          "default": null,
+          "description": "`name in expression`; repeats the line for each item.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parts": {
+          "items": {
+            "$ref": "#/$defs/PartTemplate"
+          },
+          "type": "array"
+        },
+        "vars": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Evaluated for each item, before `when`.",
+          "type": "object"
+        },
+        "when": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "parts"
+      ],
+      "type": "object"
+    },
+    "PartTemplate": {
+      "additionalProperties": false,
+      "properties": {
+        "alert": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "Text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "PdfTemplate": {
+      "additionalProperties": false,
+      "properties": {
+        "cover": {
+          "default": false,
+          "type": "boolean"
+        },
+        "footer": {
+          "default": null,
+          "description": "Page footer (text).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header": {
+          "default": null,
+          "description": "Page header (text).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "logo": {
+          "default": null,
+          "description": "Logo as a `data:image/png;base64,...`, JPEG or SVG data URI.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "organization": {
+          "default": null,
+          "description": "Organization on the cover and in the header (text).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paper": {
+          "default": "a4",
+          "description": "Typst paper name, such as `a4` or `us-letter`.",
+          "type": "string"
+        },
+        "primaryColor": {
+          "default": null,
+          "description": "Accent color as `#rrggbb`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "toc": {
+          "default": false,
+          "description": "Table of contents.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Fields that hold text accept MiniJinja template syntax such as\n`{{ cluster.name }}`. Fields named as expressions (`when`, `forEach`,\n`rows`, `alert`) hold one MiniJinja expression, with or without `{{ }}`,\nand keep the value's type.",
+  "properties": {
+    "blocks": {
+      "items": {
+        "$ref": "#/$defs/BlockTemplate"
+      },
+      "type": "array"
+    },
+    "defaultLanguage": {
+      "description": "Language whose messages stand in for a missing one.",
+      "type": "string"
+    },
+    "description": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "type": "object"
+    },
+    "displayName": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "description": "Name shown when choosing a template, by language.",
+      "type": "object"
+    },
+    "messages": {
+      "additionalProperties": {
+        "additionalProperties": {
+          "type": "string"
+        },
+        "type": "object"
+      },
+      "default": {},
+      "description": "Texts by language and key, read with `t('key', name=value)`.",
+      "type": "object"
+    },
+    "pdf": {
+      "$ref": "#/$defs/PdfTemplate",
+      "default": {
+        "cover": false,
+        "footer": null,
+        "header": null,
+        "logo": null,
+        "organization": null,
+        "paper": "a4",
+        "primaryColor": null,
+        "toc": false
+      }
+    },
+    "schemaVersion": {
+      "description": "Must be 1.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "subtitles": {
+      "default": [],
+      "description": "Lines under the title (text); empty lines are left out.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "title": {
+      "description": "Report title (text); also the default name of an export.",
+      "type": "string"
+    },
+    "vars": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "description": "Expressions evaluated once and available to every block.",
+      "type": "object"
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "defaultLanguage",
+    "title",
+    "blocks"
+  ],
+  "title": "ReportTemplate",
+  "type": "object"
+}

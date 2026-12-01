@@ -1,0 +1,386 @@
+{
+  "$defs": {
+    "DescriptionItem": {
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/ReportText"
+        }
+      },
+      "required": [
+        "label",
+        "value"
+      ],
+      "type": "object"
+    },
+    "Notice": {
+      "properties": {
+        "code": {
+          "description": "Stable identifier, such as `templateNotFound`.",
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "PdfOptions": {
+      "properties": {
+        "cover": {
+          "type": "boolean"
+        },
+        "footer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "logo": {
+          "description": "Logo as a `data:` URI.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "organization": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paper": {
+          "description": "Typst paper name, such as `a4`.",
+          "type": "string"
+        },
+        "primaryColor": {
+          "description": "Accent color as `#rrggbb`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "toc": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "paper",
+        "cover",
+        "toc"
+      ],
+      "type": "object"
+    },
+    "ReportBlock": {
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "heading",
+              "type": "string"
+            },
+            "level": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pdfOnly": {
+              "type": "boolean"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "level",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "table",
+              "type": "string"
+            },
+            "level": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pdfOnly": {
+              "type": "boolean"
+            },
+            "table": {
+              "$ref": "#/$defs/ReportTable"
+            }
+          },
+          "required": [
+            "kind",
+            "level",
+            "table"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Summary lines, each joined from its parts.",
+          "properties": {
+            "kind": {
+              "const": "lines",
+              "type": "string"
+            },
+            "lines": {
+              "items": {
+                "items": {
+                  "$ref": "#/$defs/ReportText"
+                },
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "pdfOnly": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "lines"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/DescriptionItem"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "descriptions",
+              "type": "string"
+            },
+            "pdfOnly": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A group of blocks; `cluster` names the cluster it reports on, so the\npage can offer a cluster selection.",
+          "properties": {
+            "blocks": {
+              "items": {
+                "$ref": "#/$defs/ReportBlock"
+              },
+              "type": "array"
+            },
+            "cluster": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "section",
+              "type": "string"
+            },
+            "level": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pdfOnly": {
+              "type": "boolean"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "level",
+            "blocks"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A block of the template that failed to render.",
+          "properties": {
+            "kind": {
+              "const": "error",
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "path": {
+              "description": "Position of the block in the template, such as `blocks[2].blocks[0]`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message",
+            "path"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ReportTable": {
+      "properties": {
+        "columns": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "emptyText": {
+          "type": "string"
+        },
+        "rows": {
+          "description": "Every row has a cell for each column.",
+          "items": {
+            "items": {
+              "$ref": "#/$defs/ReportText"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "columns",
+        "rows",
+        "emptyText"
+      ],
+      "type": "object"
+    },
+    "ReportText": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "properties": {
+            "alert": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "alert"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "A cell or a part of a line; an alert stands out from the text around it."
+    },
+    "TemplateRef": {
+      "properties": {
+        "builtin": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "builtin"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "blocks": {
+      "items": {
+        "$ref": "#/$defs/ReportBlock"
+      },
+      "type": "array"
+    },
+    "failedClusters": {
+      "description": "Clusters whose results could not be read; the console confirms an\nexport that leaves them out.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "language": {
+      "description": "Language the report was rendered in, such as `zh` or `en`.",
+      "type": "string"
+    },
+    "notices": {
+      "description": "Messages for the reader, such as a template that fell back to the default.",
+      "items": {
+        "$ref": "#/$defs/Notice"
+      },
+      "type": "array"
+    },
+    "pdf": {
+      "$ref": "#/$defs/PdfOptions",
+      "description": "Layout parameters of the PDF; the page ignores them."
+    },
+    "schemaVersion": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "subtitles": {
+      "description": "Lines under the title, such as the inspection date.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "template": {
+      "$ref": "#/$defs/TemplateRef"
+    },
+    "title": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "language",
+    "title",
+    "subtitles",
+    "blocks",
+    "failedClusters",
+    "notices",
+    "template",
+    "pdf"
+  ],
+  "title": "ReportDocument",
+  "type": "object"
+}

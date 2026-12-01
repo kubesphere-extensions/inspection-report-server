@@ -1,0 +1,131 @@
+# 报告模板编写指南
+
+> 写给交付工程师与平台管理员：如何编写、部署和调试巡检报告模板。设计取舍见[设计文档](./design.md)。
+
+报告模板是一份 YAML，描述报告由哪些积木组成、每个积木从数据上下文取什么数据。字段的完整定义以 [`schemas/report-template.schema.json`](../schemas/report-template.schema.json) 为准，模板可读的数据以 [`schemas/data-context.schema.json`](../schemas/data-context.schema.json) 为准。可以从内置模板入手：复制 [`generic`](../src/template/builtin/generic.yaml) 或 [`customized`](../src/template/builtin/customized.yaml) 后修改。
+
+## 部署
+
+模板放在报告服务所在命名空间、带 `inspection.nexus.kubesphere.io/report-template: "true"` 标签的 ConfigMap 中，内容在 `data["template.yaml"]`，ConfigMap 名称即模板名。示例见 [`examples/template-configmap.yaml`](../examples/template-configmap.yaml)。
+
+- `kubectl apply` 或 Helm 更新后，报告服务通过 watch 在数秒内生效，不需要重启。
+- 加 `inspection.nexus.kubesphere.io/default-template: "true"` 标签设为平台默认模板；没有时使用内置 `generic`。多个模板带该标签时按名称取第一个，模板列表会提示冲突。
+- `generic`、`customized` 是内置模板名，同名 ConfigMap 会被忽略。
+- 模板加载失败时保留上一个可用版本继续渲染，`GET /api/v1/templates` 中该模板状态为 `stale` 并列出问题；从未成功加载的模板状态为 `failed`。
+- 巡检任务以注解 `inspection.nexus.kubesphere.io/report-template` 选择模板。
+
+## 调试
+
+在部署前用预览接口试算，模板不合法时返回每个问题的位置：
+
+```bash
+curl -X POST "$SERVER/api/v1/previews?scope=platform&lang=zh" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d "$(jq -n --rawfile t template.yaml '{template: $t, task: "<record>"}')"
+```
+
+查看一条巡检记录的数据上下文，对照字段编写表达式：
+
+```bash
+curl "$SERVER/api/v1/tasks/<record>/context?scope=platform" -H "Authorization: Bearer $TOKEN"
+```
+
+## 文本与表达式
+
+模板字段分两类：
+
+- 文本字段（标题、列名、单元格值等）使用 [MiniJinja](https://docs.rs/minijinja) 模板语法：`"{{ cluster.name }} 集群"`，也可以用 `{% if %}`、`{% set %}`。
+- 表达式字段（`when`、`forEach`、`rows`、`alert`、`vars`、写成字符串的 `level`）是一个 MiniJinja 表达式，可以带或不带 `{{ }}`，保留结果的类型（列表、布尔、数值）。
+
+读取不存在的字段得到空值，不会报错；数字按 JavaScript 的写法输出（`37` 而不是 `37.0`）。
+
+## 顶层字段
+
+| 字段              | 说明                                                     |
+| ----------------- | -------------------------------------------------------- |
+| `schemaVersion`   | 固定为 `1`                                               |
+| `displayName`     | 各语言的模板名称，用于选择模板                           |
+| `description`     | 各语言的说明                                             |
+| `defaultLanguage` | 缺少当前语言的文案时使用的语言                           |
+| `messages`        | 各语言的文案，`t('key', name=value)` 读取并替换 `{name}` |
+| `vars`            | 名称到表达式，渲染前求值一次，所有积木可用               |
+| `title`           | 报告标题，也是导出 PDF 的默认名称                        |
+| `subtitles`       | 标题下的文本行，空行省略                                 |
+| `pdf`             | PDF 版式参数，见下文                                     |
+| `blocks`          | 积木列表                                                 |
+
+`t('key', default='…')` 在文案不存在时返回 `default`；不带 `default` 时返回 key 本身。语言回退顺序：请求的语言、其基础语言（`zh-CN` → `zh`）、`defaultLanguage`。
+
+## 积木
+
+所有积木支持 `when`（为假时不渲染）和 `pdfOnly`（只出现在 PDF 中）。`level` 为 1 或 2，也可以是表达式，如 `"2 if scope == 'cluster' else 1"`。
+
+| 积木           | 字段                                                                                                       |
+| -------------- | ---------------------------------------------------------------------------------------------------------- |
+| `section`      | `forEach`、`vars`、`title`、`level`、`cluster`、`blocks`                                                   |
+| `heading`      | `level`、`text`                                                                                            |
+| `table`        | `title`、`level`、`forEach`、`rows`、`as`（行变量名，默认 `row`）、`vars`、`columns`、`limit`、`emptyText` |
+| `lines`        | `lines`：每行有 `forEach`、`vars`、`when`、`parts`（`text` 与 `alert`）                                    |
+| `descriptions` | `items`：每项有 `when`、`label`、`value`、`alert`                                                          |
+
+- `forEach: name in expression` 对每一项重复：`section` 每项生成一个分组，`table` 把各项的行依次合并成一张表，`lines` 每项一行。
+- `vars` 在每一项的作用域中求值（`section` 在 `when` 之前，`table` 在每一行的列之前）。
+- 表格的列有 `title`、`value` 和可选的 `alert`（为真时单元格标为异常）。行变量之外还有 `rowIndex`。
+- `section` 的 `cluster` 标明分组对应的集群，控制台据此提供集群选择。
+
+## 数据上下文
+
+| 名称       | 说明                                                                                                                    |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `lang`     | 报告语言                                                                                                                |
+| `timezone` | 请求的时区，如 `+08:00`                                                                                                 |
+| `scope`    | `platform` 或 `cluster`                                                                                                 |
+| `task`     | 巡检记录：`name`、`plan`、`phase`、`startTime`、`endTime`                                                               |
+| `plan`     | 巡检任务：`name`、`ruleGroups`                                                                                          |
+| `clusters` | 每个集群一项，见下文                                                                                                    |
+| `findings` | 所有集群、所有结果类型的问题：`cluster`、`type`、`name`、`level`、`message`、`node`、`namespace`、`resource`、`details` |
+
+集群的字段：`name`、`provider`、`error`（结果读取失败时有值，其余字段为空）、`ruleTotal`（各规则类型的巡检项数）、`prometheus`（按规则名索引，每条规则有 `rule`、`level`、`assert`、`rawDataEnabled`、`samples`），以及保留 KubeEye 原始字段的 `opa`、`nodeInfo`、`fileChange`、`fileFilter`、`sysctl`、`systemd`、`command`、`component`、`serviceConnect`、`status`（没有该类型结果时为空）。
+
+Prometheus 样本：`labels`、`value`（数值，无法解析时为空）、`rawValue`（原文）、`metricName`、`timestamp`、`raw`（KubeEye 保存的整段字符串）。
+
+`findings` 的 `type` 与 `ruleTotal` 的键一致：`opa`、`promQL`、`filechange`、`filefilter`、`sysctl`、`systemd`、`customcommand`、`nodeinfo`、`serviceconnect`、`component`。`details` 放各类型特有的字段，如 `path`、`reason`、`rule`、`command`、`mount`、`resourcesType`、`endpoint`。
+
+## 函数
+
+| 函数                                | 说明                                             |
+| ----------------------------------- | ------------------------------------------------ |
+| `samples(cluster, 'rule')`          | 规则的样本列表，没有时为空列表                   |
+| `metric(cluster, 'rule', default)`  | 规则最后一个样本的值，没有时为 `default`         |
+| `top(cluster, 'rule')`              | 值最大的样本，并列取第一个                       |
+| `top_across(clusters, 'rule')`      | 各集群中值最大的样本：`{cluster, sample}`        |
+| `rules(cluster)`                    | 集群的 Prometheus 规则列表，按名称排序           |
+| `has_metric(cluster, 'a', ['b'])`   | 任一规则有样本                                   |
+| `sample_count(cluster, 'a', ['b'])` | 规则的样本总数                                   |
+| `ratio(a, b)`                       | `a / b`；`b` 为 0 或缺失时为 0，两者都缺失时为空 |
+| `product(list1, list2)`             | 两个列表的所有组合 `[a, b]`                      |
+| `range`、`dict` 等                  | MiniJinja 内置函数                               |
+
+## 过滤器
+
+| 过滤器                                | 示例                                     | 结果               |
+| ------------------------------------- | ---------------------------------------- | ------------------ |
+| `percent(digits=2)`                   | `0.5321 \| percent`                      | `53.21%`           |
+| `fixed(digits=2, scale=1, suffix='')` | `0.0123 \| fixed(2, 1000)`               | `12.30`            |
+| `quantity(resource)`                  | `8193200128 \| quantity('memory')`       | `7.631 Gi`         |
+| `bytes`                               | `1536 \| bytes`                          | `1.5 KiB`          |
+| `dash`                                | `none \| dash`                           | `-`                |
+| `num`                                 | `'0.5' \| num`                           | `0.5`              |
+| `avg(attribute)`                      | `samples \| avg('value')`                | 平均值             |
+| `datetime(format, tz=...)`            | `task.startTime \| datetime('%Y-%m-%d')` | 按 `timezone` 换算 |
+| `duration`                            | `3723 \| duration`                       | `1h 2m 3s`         |
+
+`percent`、`fixed`、`quantity` 对缺失值输出 `-`，对非数字文本原样输出。MiniJinja 自带的 `sort`、`selectattr`、`rejectattr`、`map`、`groupby`、`sum`、`max`、`min`、`length`、`join`、`default` 等均可使用。
+
+## PDF
+
+`pdf` 的字段：`paper`（Typst 纸张名，默认 `a4`）、`primaryColor`（`#rrggbb`，用于标题）、`organization`、`header`、`footer`（文本字段）、`logo`（base64 的 PNG、JPEG 或 SVG data URI，默认上限 512 KiB）、`cover`（封面）、`toc`（目录）。字体只能使用镜像中已有的字体。
+
+## 限制
+
+每次渲染默认限时 5 秒，每个表达式有执行预算，整份报告最多 2000 个积木，每张表最多 5000 行，模板不超过 1 MiB。超出限制或求值出错的积木显示为错误积木，其余照常渲染。

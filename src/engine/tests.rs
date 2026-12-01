@@ -1,0 +1,341 @@
+use serde_json::json;
+
+use super::*;
+use crate::{
+    context::{ContextInput, build},
+    nexus::{ClusterResultDto, ObjectMeta, Scope, ScopeParams, TaskDto, TaskSpec, TaskStatus},
+    template::parse,
+};
+
+fn context(scope: Scope) -> DataContext {
+    let task = TaskDto {
+        metadata: ObjectMeta {
+            name: "task-1".into(),
+            ..Default::default()
+        },
+        spec: Some(TaskSpec {
+            plan: Some("plan-1".into()),
+            ..Default::default()
+        }),
+        status: Some(TaskStatus {
+            phase: Some("Succeeded".into()),
+            start_time: Some("2026-11-30T20:30:00Z".into()),
+            completion_time: None,
+        }),
+    };
+    let results = vec![
+        ClusterResultDto {
+            cluster: "host".into(),
+            result: Some(json!({
+                "spec": {
+                    "inspectRuleTotal": { "promQL": 1, "sysctl": 2 },
+                    "prometheusResult": [
+                        { "name": "load", "assert": true, "level": "warning", "result": "{\"node\"=\"n1\", \"value\"=\"12.5\"}" },
+                        { "name": "load", "assert": true, "level": "warning", "result": "{\"node\"=\"n2\", \"value\"=\"0.5\"}" }
+                    ],
+                    "sysctlResult": [ { "name": "vm.swappiness", "nodeName": "n1", "value": "60", "assert": true } ]
+                }
+            })),
+            ..Default::default()
+        },
+        ClusterResultDto {
+            cluster: "edge".into(),
+            error: Some("timeout".into()),
+            ..Default::default()
+        },
+    ];
+    let scope = ScopeParams {
+        scope,
+        ..Default::default()
+    };
+    build(ContextInput {
+        lang: "zh",
+        scope: &scope,
+        task: &task,
+        plan: None,
+        results: &results,
+    })
+}
+
+fn render(engine: &Engine, source: &str, context: &DataContext) -> ReportDocument {
+    let template = parse(source, 1 << 20).unwrap();
+    let issues = engine.validate(&template);
+    assert!(issues.is_empty(), "{issues:?}");
+    engine.render(RenderInput {
+        template: &template,
+        template_ref: TemplateRef {
+            name: "test".into(),
+            builtin: false,
+        },
+        context,
+        timezone: "+08:00",
+        notices: Vec::new(),
+    })
+}
+
+const TEMPLATE: &str = r#"
+schemaVersion: 1
+defaultLanguage: en
+messages:
+  zh: { title: "报告 {name}", loadTitle: 负载 }
+  en: { title: "Report {name}", loadTitle: Load, extra: Extra }
+vars:
+  healthy: "clusters | rejectattr('error') | list"
+title: "{{ t('title', name=task.name) }}"
+subtitles:
+  - "{{ task.startTime | datetime('%Y-%m-%d') }}"
+  - "{{ '' }}"
+blocks:
+  - kind: section
+    forEach: cluster in healthy
+    title: "{{ cluster.name }}"
+    cluster: "{{ cluster.name }}"
+    level: "1"
+    blocks:
+      - kind: table
+        level: 2
+        title: "{{ t('loadTitle') }} / {{ t('extra') }} / {{ t('missing', default='fallback') }}"
+        rows: "samples(cluster, 'load') | sort(attribute='value', reverse=true)"
+        columns:
+          - { title: Node, value: "{{ row.labels.node }}" }
+          - { title: Value, value: "{{ row.value }}", alert: "row.value > 10" }
+  - kind: table
+    title: All
+    forEach: cluster in healthy
+    rows: "samples(cluster, 'load')"
+    limit: 1
+    vars:
+      double: "row.value * 2"
+    columns:
+      - { title: Double, value: "{{ double }}" }
+  - kind: heading
+    when: "false"
+    text: hidden
+  - kind: lines
+    lines:
+      - forEach: c in clusters
+        when: "c.error"
+        parts:
+          - text: "{{ c.name }}: "
+          - { text: failed, alert: "true" }
+  - kind: descriptions
+    items:
+      - { label: Clusters, value: "{{ clusters | length }}" }
+      - { label: Findings, value: "{{ findings | length }}", alert: "findings | length > 0" }
+"#;
+
+#[test]
+fn renders_a_template() {
+    let engine = Engine::new(Limits::default());
+    let document = render(&engine, TEMPLATE, &context(Scope::Platform));
+
+    assert_eq!(document.title, "报告 task-1");
+    // Times read in the report's time zone; empty subtitles are left out.
+    assert_eq!(document.subtitles, ["2026-12-01"]);
+    assert_eq!(document.failed_clusters, ["edge"]);
+
+    let ReportBlock::Section {
+        title,
+        cluster,
+        blocks,
+        level,
+        ..
+    } = &document.blocks[0]
+    else {
+        panic!("expected a section: {:?}", document.blocks[0]);
+    };
+    assert_eq!(
+        (title.as_deref(), cluster.as_deref(), *level),
+        (Some("host"), Some("host"), 1)
+    );
+    let ReportBlock::Table { table, level, .. } = &blocks[0] else {
+        panic!("expected a table");
+    };
+    assert_eq!(*level, 2);
+    // A message missing in zh falls back to the default language.
+    assert_eq!(table.title.as_deref(), Some("负载 / Extra / fallback"));
+    assert_eq!(
+        table.rows,
+        vec![
+            vec![
+                "n1".into(),
+                ReportText::Alert {
+                    alert: "12.5".into()
+                }
+            ],
+            vec!["n2".into(), "0.5".into()],
+        ]
+    );
+
+    let ReportBlock::Table { table, .. } = &document.blocks[1] else {
+        panic!("expected a table");
+    };
+    assert_eq!(table.rows, vec![vec![ReportText::from("25")]]);
+    assert_eq!(table.empty_text, "暂无数据");
+
+    let ReportBlock::Lines { lines, .. } = &document.blocks[2] else {
+        panic!("expected lines: {:?}", document.blocks[2]);
+    };
+    assert_eq!(
+        lines,
+        &vec![vec![
+            "edge: ".into(),
+            ReportText::Alert {
+                alert: "failed".into()
+            }
+        ]]
+    );
+
+    let ReportBlock::Descriptions { items, .. } = &document.blocks[3] else {
+        panic!("expected descriptions");
+    };
+    assert_eq!(items[0].value, "2".into());
+    assert_eq!(items[1].value, ReportText::Alert { alert: "3".into() });
+}
+
+#[test]
+fn isolates_failing_blocks() {
+    let engine = Engine::new(Limits::default());
+    let document = render(
+        &engine,
+        r#"
+schemaVersion: 1
+defaultLanguage: en
+title: Report
+blocks:
+  - kind: table
+    rows: "clusters | no_such_filter"
+    columns: [ { title: A, value: x } ]
+  - kind: heading
+    text: "{{ missing.deeply.nested }}after"
+  - kind: table
+    rows: "42"
+    columns: [ { title: A, value: x } ]
+"#,
+        &context(Scope::Platform),
+    );
+    assert!(matches!(&document.blocks[0], ReportBlock::Error { path, .. } if path == "blocks[0]"));
+    // Reading a missing field is empty, not an error.
+    assert!(matches!(&document.blocks[1], ReportBlock::Heading { text, .. } if text == "after"));
+    assert!(
+        matches!(&document.blocks[2], ReportBlock::Error { message, .. } if message.contains("not a list")),
+        "{:?}",
+        document.blocks[2]
+    );
+}
+
+#[test]
+fn enforces_limits() {
+    let engine = Engine::new(Limits {
+        max_rows: 2,
+        max_blocks: 3,
+        ..Limits::default()
+    });
+    let document = render(
+        &engine,
+        r#"
+schemaVersion: 1
+defaultLanguage: en
+title: Report
+blocks:
+  - kind: table
+    rows: "range(5)"
+    columns: [ { title: A, value: "{{ row }}" } ]
+  - kind: section
+    forEach: i in range(2)
+    blocks:
+      - { kind: heading, text: "{{ i }}" }
+  - { kind: heading, text: never }
+"#,
+        &context(Scope::Platform),
+    );
+    assert!(
+        matches!(&document.blocks[0], ReportBlock::Error { message, .. } if message.contains("more than 2"))
+    );
+    let last = document.blocks.last().unwrap();
+    assert!(
+        matches!(last, ReportBlock::Error { message, .. } if message.contains("more than 3 blocks")),
+        "{last:?}"
+    );
+
+    let fuel = Engine::new(Limits {
+        fuel: 50,
+        ..Limits::default()
+    });
+    let document = render(
+        &fuel,
+        "schemaVersion: 1\ndefaultLanguage: en\ntitle: R\nblocks:\n  - { kind: heading, text: \"{% for i in range(1000) %}{{ i }}{% endfor %}\" }\n",
+        &context(Scope::Platform),
+    );
+    assert!(
+        matches!(&document.blocks[0], ReportBlock::Error { message, .. } if message.contains("fuel"))
+    );
+}
+
+#[test]
+fn reports_template_problems() {
+    let engine = Engine::new(Limits::default());
+    let template = parse(
+        r#"
+schemaVersion: 2
+defaultLanguage: ""
+title: "{{ unclosed"
+pdf: { paper: "A4!", primaryColor: red, logo: "http://example.com/logo.png" }
+vars: { "1bad": "1 +" }
+blocks:
+  - kind: table
+    level: 3
+    forEach: clusters
+    rows: "clusters |"
+    as: "not a name"
+    columns: []
+"#,
+        1 << 20,
+    )
+    .unwrap();
+    let paths: Vec<String> = engine
+        .validate(&template)
+        .into_iter()
+        .map(|issue| issue.path)
+        .collect();
+    for expected in [
+        "schemaVersion",
+        "defaultLanguage",
+        "title",
+        "pdf.paper",
+        "pdf.primaryColor",
+        "pdf.logo",
+        "vars.1bad",
+        "blocks[0].level",
+        "blocks[0].forEach",
+        "blocks[0].rows",
+        "blocks[0].as",
+        "blocks[0].columns",
+    ] {
+        assert!(
+            paths.iter().any(|path| path == expected),
+            "missing {expected} in {paths:?}"
+        );
+    }
+}
+
+#[test]
+fn renders_the_built_in_templates() {
+    let engine = Engine::new(Limits::default());
+    for (name, source) in crate::template::BUILTIN_TEMPLATES {
+        for scope in [Scope::Platform, Scope::Cluster] {
+            let document = render(&engine, source, &context(scope));
+            let errors: Vec<_> = document
+                .blocks
+                .iter()
+                .filter(|block| block.has_error())
+                .collect();
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            assert!(
+                document.notices.is_empty(),
+                "{name}: {:?}",
+                document.notices
+            );
+        }
+    }
+}

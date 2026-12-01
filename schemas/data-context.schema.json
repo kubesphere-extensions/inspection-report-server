@@ -1,0 +1,308 @@
+{
+  "$defs": {
+    "ClusterData": {
+      "properties": {
+        "command": true,
+        "component": true,
+        "error": {
+          "description": "Why the cluster's result could not be read; its other fields are empty.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fileChange": true,
+        "fileFilter": true,
+        "name": {
+          "type": "string"
+        },
+        "nodeInfo": true,
+        "opa": {
+          "description": "The following keep the fields of the KubeEye result type; `null` when\nthe record has no result of that type."
+        },
+        "prometheus": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PrometheusRule"
+          },
+          "description": "Prometheus rules by rule name, with their samples parsed.",
+          "type": "object"
+        },
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ruleTotal": {
+          "additionalProperties": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "description": "Number of checks by KubeEye rule type (`inspectRuleTotal`).",
+          "type": "object"
+        },
+        "serviceConnect": true,
+        "status": {
+          "description": "The `status` of the KubeEye result, such as its risk level counts."
+        },
+        "sysctl": true,
+        "systemd": true
+      },
+      "required": [
+        "name",
+        "ruleTotal",
+        "prometheus"
+      ],
+      "type": "object"
+    },
+    "Finding": {
+      "properties": {
+        "cluster": {
+          "type": "string"
+        },
+        "details": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Fields of the result type that the others lack, such as `path`,\n`reason`, `rule`, `command`, `mount`, `resourcesType` or `endpoint`.",
+          "type": "object"
+        },
+        "level": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resource": {
+          "description": "Kind of the Kubernetes resource, for `opa` findings.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "description": "KubeEye rule type, as `ruleTotal` names it: `opa`, `promQL`,\n`filechange`, `filefilter`, `sysctl`, `systemd`, `customcommand`,\n`nodeinfo`, `serviceconnect` or `component`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cluster",
+        "type",
+        "name",
+        "level",
+        "message",
+        "details"
+      ],
+      "type": "object"
+    },
+    "PlanInfo": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "ruleGroups": {
+          "description": "Rule groups the inspection task references.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "ruleGroups"
+      ],
+      "type": "object"
+    },
+    "PrometheusRule": {
+      "properties": {
+        "assert": {
+          "description": "Whether any sample failed the rule.",
+          "type": "boolean"
+        },
+        "level": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "rawDataEnabled": {
+          "description": "Whether the rule keeps its samples as data for reports.",
+          "type": "boolean"
+        },
+        "rule": {
+          "description": "The PromQL query.",
+          "type": "string"
+        },
+        "samples": {
+          "items": {
+            "$ref": "#/$defs/PrometheusSample"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "rule",
+        "level",
+        "assert",
+        "rawDataEnabled",
+        "samples"
+      ],
+      "type": "object"
+    },
+    "PrometheusSample": {
+      "properties": {
+        "assert": {
+          "type": "boolean"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Labels of the sample, without `value`, `timestamp` and `metricName`.",
+          "type": "object"
+        },
+        "metricName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "raw": {
+          "description": "The sample string as KubeEye stored it.",
+          "type": "string"
+        },
+        "rawValue": {
+          "description": "The value as KubeEye wrote it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timestamp": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "description": "The value as a number; `null` when it is not one.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "labels",
+        "assert",
+        "raw"
+      ],
+      "type": "object"
+    },
+    "Scope": {
+      "enum": [
+        "platform",
+        "cluster"
+      ],
+      "type": "string"
+    },
+    "TaskInfo": {
+      "properties": {
+        "endTime": {
+          "description": "RFC 3339 time.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "phase": {
+          "description": "`Pending`, `Running`, `Succeeded` or `Failed`.",
+          "type": "string"
+        },
+        "plan": {
+          "type": "string"
+        },
+        "startTime": {
+          "description": "RFC 3339 time.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "plan",
+        "phase"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "clusters": {
+      "items": {
+        "$ref": "#/$defs/ClusterData"
+      },
+      "type": "array"
+    },
+    "findings": {
+      "description": "Every issue of every cluster and result type in one list.",
+      "items": {
+        "$ref": "#/$defs/Finding"
+      },
+      "type": "array"
+    },
+    "lang": {
+      "description": "Language the report renders in, such as `zh` or `en`.",
+      "type": "string"
+    },
+    "plan": {
+      "$ref": "#/$defs/PlanInfo"
+    },
+    "schemaVersion": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "scope": {
+      "$ref": "#/$defs/Scope",
+      "description": "`platform` or `cluster` inspection."
+    },
+    "task": {
+      "$ref": "#/$defs/TaskInfo"
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "lang",
+    "scope",
+    "task",
+    "plan",
+    "clusters",
+    "findings"
+  ],
+  "title": "DataContext",
+  "type": "object"
+}

@@ -1,0 +1,422 @@
+# Built-in customized report: the cluster health dashboard of the KubeEye
+# extension, with its tables, columns, units and rounding, computed from
+# the Prometheus results of the cmft rule group.
+#
+# Node readiness used to be read live from the cluster. It now comes from
+# these PromQL rules, which the rule group has to provide:
+#   nodes_total:         count(kube_node_info)
+#   nodes_not_ready:     count(kube_node_status_condition{condition="Ready",status="true"} == 0)
+#   nodes_unschedulable: count((kube_node_spec_unschedulable == 1) and on(node) (kube_node_status_condition{condition="Ready",status="true"} == 1))
+#   nodes_ready:         count((kube_node_spec_unschedulable == 0) and on(node) (kube_node_status_condition{condition="Ready",status="true"} == 1))
+schemaVersion: 1
+displayName:
+  zh: 集群健康报告
+  en: Cluster health report
+description:
+  zh: KubeEye 扩展组件的集群健康看板，需要 cmft 巡检规则组。
+  en: The cluster health dashboard of the KubeEye extension; needs the cmft rule group.
+defaultLanguage: zh
+messages:
+  zh:
+    title: 巡检报告
+    inspectionDate: "巡检日期：{date}"
+    normal: 正常
+    abnormal: 异常
+    noData: 暂无异常数据
+    rulesEmpty: 暂无数据
+    clusterLabel: "集群 {cluster}"
+    highestClusterCpu: 集群 CPU 最高使用率
+    highestClusterMemory: 集群内存最高使用率
+    highestClusterStorage: 集群存储最高使用率
+    overview: 概览
+    clusterStatus: 集群状态
+    clusterResources: 集群资源
+    prometheusRules: Prometheus 规则
+    cluster: 集群
+    clusterName: 集群名称
+    node: 节点
+    status: 状态
+    resourceType: 资源类型
+    averageCpu: CPU 平均使用率
+    averageMemory: 内存平均使用率
+    averageStorage: 存储平均使用率
+    highestCpu: CPU 最高使用率
+    highestMemory: 内存最高使用率
+    highestStorage: 存储最高使用率
+    clusterUsage: "{cluster} 集群资源使用量"
+    metric: metrics
+    total: total
+    usage: usage
+    requests: requests
+    limits: limits
+    percent: percent(%)
+    clusterOverview: "{cluster} 集群概览"
+    inspectionItem: 巡检项
+    abnormalCount: 异常数量
+    item.component: 组件健康状态
+    item.filesystem_avail: 文件系统可用空间
+    item.filesystem_readonly: 文件只读
+    item.harbor_health: Harbor 健康状态
+    item.harbor_ref_work_replication: Harbor 备份
+    item.node_load_15: 平均 15 分钟负载
+    item.node_loadapp_etcd_backup_status: etcd 备份
+    etcdBackup: 各集群 etcd 备份状态
+    allNodes: 全部节点
+    apiServer: 集群 API Server 状态
+    apiRequestRate: 每秒 API 请求数
+    apiRequestLatency: API 请求延迟 (ms)
+    nodeReadiness: 集群节点就绪状态信息
+    nodeTotal: 节点总数
+    nodeReady: 已就绪数量
+    nodeUnschedulable: 不可调度数量
+    nodeNotReady: NotReady 数量
+    componentStatus: "{cluster} 集群组件状态信息"
+    workload: workload
+    filesystemAvailable: 集群文件系统可用空间检测
+    filesystemReadonly: 集群文件系统只读空间检测
+    directory: 目录
+    availablePercent: 可用空间百分比
+    readonlyPercent: 只读空间百分比
+    highestUsage: 集群资源最高用量
+    highestUsageRate: 最高使用率
+    resource.cpu: CPU
+    resource.memory: MEMORY
+    resource.disk: DISK
+    resource.pod: Pod
+    nodeLoad: "{cluster} 集群 15 分钟负载"
+    nodeLoadValue: CPU 平均负载（15 分钟）
+    overallocatedClusters: CPU、内存和 Pod 资源分配率过高的集群
+    overallocatedNodes: 资源分配率过高的节点
+    ratio: 百分比
+    clusterPrometheusRules: "{cluster} 集群 Prometheus 规则"
+    ruleName: 规则名称
+    rule: 规则
+    result: 结果
+  en:
+    title: Inspection Report
+    inspectionDate: "Inspection Date: {date}"
+    normal: Normal
+    abnormal: Abnormal
+    noData: No Abnormal Data
+    rulesEmpty: No Data
+    clusterLabel: "Cluster {cluster}"
+    highestClusterCpu: Maximum Cluster CPU Usage
+    highestClusterMemory: Maximum Cluster Memory Usage
+    highestClusterStorage: Maximum Cluster Storage Usage
+    overview: Overview
+    clusterStatus: Cluster Status
+    clusterResources: Cluster Resources
+    prometheusRules: Prometheus Rules
+    cluster: Cluster
+    clusterName: Cluster Name
+    node: Node
+    status: Status
+    resourceType: Resource Type
+    averageCpu: Average CPU Utilization
+    averageMemory: Average Memory Utilization
+    averageStorage: Average Storage Utilization
+    highestCpu: Maximum CPU Utilization
+    highestMemory: Maximum Memory Utilization
+    highestStorage: Maximum Storage Utilization
+    clusterUsage: "{cluster} Cluster Resource Usage"
+    metric: Metrics
+    total: Total
+    usage: Usage
+    requests: Requests
+    limits: Limits
+    percent: Percent (%)
+    clusterOverview: "{cluster} Cluster Overview"
+    inspectionItem: Inspection Item
+    abnormalCount: Number of Abnormalities
+    item.component: Component Health Status
+    item.filesystem_avail: Filesystem Available Space
+    item.filesystem_readonly: File Read-only
+    item.harbor_health: Harbor Health
+    item.harbor_ref_work_replication: Harbor Backup
+    item.node_load_15: Average 15-minute Load
+    item.node_loadapp_etcd_backup_status: etcd Backup
+    etcdBackup: etcd Backup Status of Each Cluster
+    allNodes: All Nodes
+    apiServer: Cluster API Server Status
+    apiRequestRate: API Requests Per Second
+    apiRequestLatency: API Request Latency (ms)
+    nodeReadiness: Cluster Node Readiness Information
+    nodeTotal: Total Number of Nodes
+    nodeReady: Number of Ready
+    nodeUnschedulable: Number of Non-schedulable
+    nodeNotReady: Number of NotReady
+    componentStatus: "{cluster} Cluster Component Status Information"
+    workload: Workload
+    filesystemAvailable: Cluster Filesystem Available Space Check
+    filesystemReadonly: Cluster Filesystem Read-only Space Check
+    directory: Directory
+    availablePercent: Available Space Percentage
+    readonlyPercent: Read-only Space Percentage
+    highestUsage: Cluster Resource Maximum Usage
+    highestUsageRate: Maximum Usage Rate
+    resource.cpu: CPU
+    resource.memory: MEMORY
+    resource.disk: DISK
+    resource.pod: Pod
+    nodeLoad: "{cluster} Cluster 15 Minute Load"
+    nodeLoadValue: Average CPU Load (15 min)
+    overallocatedClusters: Clusters with High CPU, Memory and Pod Resource Allocation
+    overallocatedNodes: Nodes with High Resource Allocation
+    ratio: Percentage
+    clusterPrometheusRules: "{cluster} Cluster Prometheus Rules"
+    ruleName: Rule Name
+    rule: Rule
+    result: Result
+vars:
+  # Clusters whose results were read.
+  healthy: "clusters | rejectattr('error') | list"
+  # Rules of the resource usage; a cluster reports usage when it has any.
+  usageRules: >-
+    ['cluster_cpu_usage', 'cluster_cpu_total', 'cluster_memory_usage_wo_cache', 'cluster_memory_total',
+    'cluster_disk_size_usage', 'cluster_disk_size_capacity', 'cluster_pod_running_count', 'cluster_pod_quota',
+    'cluster_pod_memory_requests_total', 'cluster_pod_memory_limits_total', 'cluster_pod_cpu_requests_total',
+    'cluster_pod_cpu_limits_total']
+  # Rules whose samples count as abnormal, besides failed components.
+  abnormalRules: >-
+    ['filesystem_avail', 'filesystem_readonly', 'harbor_health', 'harbor_ref_work_replication',
+    'node_load_15', 'node_loadapp_etcd_backup_status']
+title: "{{ t('title') }}"
+subtitles:
+  - "{% if task.startTime %}{{ t('inspectionDate', date=(task.startTime | datetime('%Y-%m-%d'))) }}{% endif %}"
+blocks:
+  - kind: lines
+    lines:
+      - forEach: c in healthy
+        vars:
+          abnormal: "sample_count(c, abnormalRules) + ((c.component or []) | selectattr('assert') | list | length) > 0"
+        parts:
+          - text: "{{ t('clusterLabel', cluster=c.name) }}: "
+          - text: "{{ t('abnormal') if abnormal else t('normal') }}"
+            alert: abnormal
+      - parts:
+          - text: "{{ t('highestClusterCpu') }}: {% set h = top_across(healthy, 'node_cpu_utilisation') %}{% if h %}{{ h.sample.value | percent }} ({{ h.cluster }}, {{ h.sample.labels.node }}){% else %}-{% endif %}"
+      - parts:
+          - text: "{{ t('highestClusterMemory') }}: {% set h = top_across(healthy, 'node_memory_utilisation') %}{% if h %}{{ h.sample.value | percent }} ({{ h.cluster }}, {{ h.sample.labels.node }}){% else %}-{% endif %}"
+      - parts:
+          - text: "{{ t('highestClusterStorage') }}: {% set h = top_across(healthy, 'node_disk_size_utilisation') %}{% if h %}{{ h.sample.value | percent }} ({{ h.cluster }}, {{ h.sample.labels.node }}){% else %}-{% endif %}"
+
+  - kind: heading
+    level: 1
+    text: "{{ t('overview') }}"
+    pdfOnly: true
+
+  - kind: table
+    level: 2
+    rows: healthy
+    as: c
+    vars:
+      hasUsage: "has_metric(c, usageRules)"
+    columns:
+      - { title: "{{ t('clusterName') }}", value: "{{ c.name }}" }
+      - title: "{{ t('averageCpu') }}"
+        value: "{{ ratio(metric(c, 'cluster_cpu_usage', 0), metric(c, 'cluster_cpu_total', 0)) | percent if hasUsage else '-' }}"
+      - title: "{{ t('averageMemory') }}"
+        value: "{{ ratio(metric(c, 'cluster_memory_usage_wo_cache', 0), metric(c, 'cluster_memory_total', 0)) | percent if hasUsage else '-' }}"
+      - title: "{{ t('averageStorage') }}"
+        value: "{{ ratio(metric(c, 'cluster_disk_size_usage', 0), metric(c, 'cluster_disk_size_capacity', 0)) | percent if hasUsage else '-' }}"
+      - { title: "{{ t('highestCpu') }}", value: "{{ top(c, 'node_cpu_utilisation').value | percent }}" }
+      - { title: "{{ t('highestMemory') }}", value: "{{ top(c, 'node_memory_utilisation').value | percent }}" }
+      - { title: "{{ t('highestStorage') }}", value: "{{ top(c, 'node_disk_size_utilisation').value | percent }}" }
+
+  - kind: section
+    forEach: c in healthy
+    vars:
+      resources: >-
+        [{'name': 'cpu', 'total': 'cluster_cpu_total', 'usage': 'cluster_cpu_usage',
+          'requests': 'cluster_pod_cpu_requests_total', 'limits': 'cluster_pod_cpu_limits_total'},
+         {'name': 'disk', 'total': 'cluster_disk_size_capacity', 'usage': 'cluster_disk_size_usage'},
+         {'name': 'memory', 'total': 'cluster_memory_total', 'usage': 'cluster_memory_usage_wo_cache',
+          'requests': 'cluster_pod_memory_requests_total', 'limits': 'cluster_pod_memory_limits_total'},
+         {'name': 'pod', 'total': 'cluster_pod_quota', 'usage': 'cluster_pod_running_count'}]
+        if has_metric(c, usageRules) else []
+    blocks:
+      - kind: table
+        level: 2
+        title: "{{ t('clusterUsage', cluster=c.name) }}"
+        rows: resources
+        as: r
+        columns:
+          - { title: "{{ t('metric') }}", value: "{{ r.name }}" }
+          - { title: "{{ t('total') }}", value: "{{ metric(c, r.total, 0) | quantity(r.name) }}" }
+          - { title: "{{ t('usage') }}", value: "{{ metric(c, r.usage, 0) | quantity(r.name) }}" }
+          - { title: "{{ t('requests') }}", value: "{{ metric(c, r.requests, 0) | quantity(r.name) if r.requests else '-' }}" }
+          - { title: "{{ t('limits') }}", value: "{{ metric(c, r.limits, 0) | quantity(r.name) if r.limits else '-' }}" }
+          - { title: "{{ t('percent') }}", value: "{{ ratio(metric(c, r.usage, 0), metric(c, r.total, 0)) | percent }}" }
+
+  - kind: section
+    forEach: c in healthy
+    blocks:
+      - kind: table
+        level: 2
+        title: "{{ t('clusterOverview', cluster=c.name) }}"
+        rows: >-
+          [{'item': 'component', 'value': (c.component or []) | selectattr('assert') | list | length},
+           {'item': 'filesystem_avail', 'value': sample_count(c, 'filesystem_avail')},
+           {'item': 'filesystem_readonly', 'value': sample_count(c, 'filesystem_readonly')},
+           {'item': 'harbor_health', 'value': sample_count(c, 'harbor_health')},
+           {'item': 'harbor_ref_work_replication', 'value': sample_count(c, 'harbor_ref_work_replication')},
+           {'item': 'node_load_15', 'value': sample_count(c, 'node_load_15')},
+           {'item': 'node_loadapp_etcd_backup_status', 'value': sample_count(c, 'node_loadapp_etcd_backup_status')}]
+          | selectattr('value')
+        as: r
+        columns:
+          - { title: "{{ t('inspectionItem') }}", value: "{{ t('item.' ~ r.item) }}" }
+          - { title: "{{ t('abnormalCount') }}", value: "{{ r.value }}" }
+
+  - kind: heading
+    level: 1
+    text: "{{ t('clusterStatus') }}"
+    pdfOnly: true
+
+  # A cluster without backup data counts as normal on all of its nodes.
+  - kind: table
+    level: 2
+    title: "{{ t('etcdBackup') }}"
+    forEach: c in healthy
+    rows: "samples(c, 'node_loadapp_etcd_backup_status') or [{'fallback': true, 'value': 0}]"
+    columns:
+      - { title: "{{ t('cluster') }}", value: "{{ c.name }}" }
+      - { title: "{{ t('node') }}", value: "{{ t('allNodes') if row.fallback else row.labels.instance }}" }
+      - title: "{{ t('status') }}"
+        value: "{{ t('normal') if row.value == 0 else (t('abnormal') if row.value == 1 else (row.rawValue | dash)) }}"
+        alert: "row.value == 1"
+
+  - kind: table
+    level: 2
+    title: "{{ t('apiServer') }}"
+    rows: healthy
+    as: c
+    columns:
+      - { title: "{{ t('cluster') }}", value: "{{ c.name }}" }
+      - { title: "{{ t('apiRequestRate') }}", value: "{{ metric(c, 'apiserver_request_rate') | fixed }}" }
+      # KubeEye reports seconds; the table shows milliseconds.
+      - { title: "{{ t('apiRequestLatency') }}", value: "{{ metric(c, 'apiserver_request_latencies') | fixed(2, 1000) }}" }
+
+  - kind: table
+    level: 2
+    title: "{{ t('nodeReadiness') }}"
+    rows: healthy
+    as: c
+    vars:
+      # count() returns nothing for zero nodes; with a total, a missing count is 0.
+      zero: "0 if has_metric(c, 'nodes_total') else none"
+    columns:
+      - { title: "{{ t('cluster') }}", value: "{{ c.name }}" }
+      - { title: "{{ t('nodeTotal') }}", value: "{{ metric(c, 'nodes_total') | dash }}" }
+      - { title: "{{ t('nodeReady') }}", value: "{{ metric(c, 'nodes_ready', zero) | dash }}" }
+      - { title: "{{ t('nodeUnschedulable') }}", value: "{{ metric(c, 'nodes_unschedulable', zero) | dash }}" }
+      - { title: "{{ t('nodeNotReady') }}", value: "{{ metric(c, 'nodes_not_ready', zero) | dash }}" }
+
+  - kind: section
+    forEach: c in healthy
+    when: "c.component is not none"
+    blocks:
+      - kind: table
+        level: 2
+        title: "{{ t('componentStatus', cluster=c.name) }}"
+        rows: c.component
+        columns:
+          - { title: "{{ t('workload') }}", value: "{{ row.name | dash }}" }
+          # KubeEye asserts a component that failed its check.
+          - { title: "{{ t('status') }}", value: "{{ t('abnormal') if row.assert else t('normal') }}", alert: row.assert }
+
+  - kind: heading
+    level: 1
+    text: "{{ t('clusterResources') }}"
+    pdfOnly: true
+
+  - kind: table
+    level: 2
+    title: "{{ t('filesystemAvailable') }}"
+    forEach: c in healthy
+    rows: "samples(c, 'filesystem_avail')"
+    columns:
+      - { title: "{{ t('cluster') }}", value: "{{ c.name }}" }
+      - { title: "{{ t('node') }}", value: "{{ row.labels.instance }}" }
+      - { title: "{{ t('directory') }}", value: "{{ row.labels.mountpoint }}" }
+      - { title: "{{ t('availablePercent') }}", value: "{{ row.value | percent }}" }
+
+  - kind: table
+    level: 2
+    title: "{{ t('filesystemReadonly') }}"
+    forEach: c in healthy
+    rows: "samples(c, 'filesystem_readonly')"
+    columns:
+      - { title: "{{ t('cluster') }}", value: "{{ c.name }}" }
+      - { title: "{{ t('node') }}", value: "{{ row.labels.instance }}" }
+      - { title: "{{ t('directory') }}", value: "{{ row.labels.mountpoint }}" }
+      - { title: "{{ t('readonlyPercent') }}", value: "{{ row.value | percent }}" }
+
+  - kind: table
+    level: 2
+    title: "{{ t('highestUsage') }}"
+    forEach: c in healthy
+    rows: >-
+      [{'resource': 'cpu', 'sample': top(c, 'node_cpu_utilisation')},
+       {'resource': 'disk', 'sample': top(c, 'node_disk_size_utilisation')},
+       {'resource': 'memory', 'sample': top(c, 'node_memory_utilisation')}]
+      | selectattr('sample')
+    columns:
+      - { title: "{{ t('cluster') }}", value: "{{ c.name }}" }
+      - { title: "{{ t('resourceType') }}", value: "{{ t('resource.' ~ row.resource) }}" }
+      - { title: "{{ t('node') }}", value: "{{ row.sample.labels.node }}" }
+      - { title: "{{ t('highestUsageRate') }}", value: "{{ row.sample.value | percent }}" }
+
+  - kind: section
+    forEach: c in healthy
+    when: "has_metric(c, 'node_load_15')"
+    blocks:
+      - kind: table
+        level: 2
+        title: "{{ t('nodeLoad', cluster=c.name) }}"
+        rows: "samples(c, 'node_load_15')"
+        columns:
+          - { title: "{{ t('cluster') }}", value: "{{ c.name }}" }
+          - { title: "{{ t('node') }}", value: "{{ row.labels.node }}" }
+          - { title: "{{ t('nodeLoadValue') }}", value: "{{ row.rawValue | dash }}" }
+
+  - kind: table
+    level: 2
+    title: "{{ t('overallocatedClusters') }}"
+    forEach: pair in product(healthy, ['cpu', 'memory', 'pod'])
+    rows: "samples(pair[0], 'cluster_' ~ pair[1] ~ '_usage_ratio')"
+    columns:
+      - { title: "{{ t('cluster') }}", value: "{{ pair[0].name }}" }
+      - { title: "{{ t('resourceType') }}", value: "{{ t('resource.' ~ pair[1]) }}" }
+      - { title: "{{ t('ratio') }}", value: "{{ row.value | fixed(2, 100, '%') }}" }
+
+  - kind: table
+    level: 2
+    title: "{{ t('overallocatedNodes') }}"
+    forEach: pair in product(healthy, ['cpu', 'memory', 'pod'])
+    rows: "samples(pair[0], 'node_' ~ pair[1] ~ '_usage_ratio')"
+    columns:
+      - { title: "{{ t('node') }}", value: "{{ row.labels.node }}" }
+      - { title: "{{ t('cluster') }}", value: "{{ pair[0].name }}" }
+      - { title: "{{ t('resourceType') }}", value: "{{ t('resource.' ~ pair[1]) }}" }
+      - { title: "{{ t('ratio') }}", value: "{{ row.value | fixed(2, 100, '%') }}" }
+
+  - kind: heading
+    level: 1
+    text: "{{ t('prometheusRules') }}"
+    pdfOnly: true
+
+  - kind: section
+    forEach: c in healthy
+    blocks:
+      - kind: heading
+        level: 2
+        text: "{{ t('clusterPrometheusRules', cluster=c.name) }}"
+      - kind: table
+        level: 2
+        rows: "rules(c) | selectattr('rawDataEnabled')"
+        emptyText: "{{ t('rulesEmpty') }}"
+        columns:
+          - { title: "{{ t('ruleName') }}", value: "{{ row.name }}" }
+          - { title: "{{ t('rule') }}", value: "{{ row.rule }}" }
+          - { title: "{{ t('result') }}", value: "{{ row.samples | map(attribute='raw') | join('\n') }}" }

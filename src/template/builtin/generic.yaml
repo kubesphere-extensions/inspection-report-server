@@ -1,0 +1,190 @@
+# Built-in generic report: for each cluster, the checks and issues by
+# KubeEye rule type, then the issues of each type in the columns KubeEye's
+# own HTML report used. Works with any rule group.
+schemaVersion: 1
+displayName:
+  zh: 通用巡检报告
+  en: Generic inspection report
+description:
+  zh: 按集群列出巡检概览与各类巡检结果中发现的问题，适用于任何巡检规则组。
+  en: Lists the overview and the issues of every result type by cluster; works with any rule group.
+defaultLanguage: zh
+messages:
+  zh:
+    title: 巡检报告
+    inspectionDate: "巡检日期：{date}"
+    clusterTotal: "共 {count} 个集群"
+    clusterTitle: "{cluster} 集群"
+    overview: 巡检概览
+    ruleType: 巡检类型
+    ruleCount: 巡检项数
+    issueCount: 异常数
+    noData: 暂无巡检数据
+    type.opa: 资源配置
+    type.promql: Prometheus 指标
+    type.filechange: 文件变更
+    type.filefilter: 文件内容
+    type.sysctl: 内核参数
+    type.systemd: 系统服务
+    type.customcommand: 自定义命令
+    type.nodeinfo: 节点信息
+    type.serviceconnect: 服务连通性
+    type.component: 系统组件
+  en:
+    title: Inspection Report
+    inspectionDate: "Inspection Date: {date}"
+    clusterTotal: "{count} clusters"
+    clusterTotalOne: "1 cluster"
+    clusterTitle: "{cluster} Cluster"
+    overview: Overview
+    ruleType: Inspection type
+    ruleCount: Checks
+    issueCount: Issues
+    noData: No inspection data
+    type.opa: Resource configuration
+    type.promql: Prometheus metrics
+    type.filechange: File changes
+    type.filefilter: File content
+    type.sysctl: Kernel parameters
+    type.systemd: System services
+    type.customcommand: Custom commands
+    type.nodeinfo: Node information
+    type.serviceconnect: Service connectivity
+    type.component: System components
+vars:
+  # Cluster inspection reports several clusters under their own headings.
+  multiCluster: "scope == 'cluster'"
+title: "{{ t('title') }}"
+subtitles:
+  - "{% if task.startTime %}{{ t('inspectionDate', date=(task.startTime | datetime('%Y-%m-%d'))) }}{% endif %}"
+  - "{% if multiCluster %}{% set n = clusters | length %}{{ t('clusterTotalOne', default=t('clusterTotal', count=n)) if n == 1 else t('clusterTotal', count=n) }}{% endif %}"
+blocks:
+  - kind: section
+    forEach: cluster in clusters
+    when: "not cluster.error"
+    title: "{% if multiCluster %}{{ t('clusterTitle', cluster=cluster.name) }}{% endif %}"
+    cluster: "{{ cluster.name }}"
+    level: 1
+    vars:
+      found: "findings | selectattr('cluster', 'equalto', cluster.name) | list"
+      tableLevel: "2 if multiCluster else 1"
+    blocks:
+      - kind: table
+        level: "tableLevel"
+        title: "{{ t('overview') }}"
+        rows: "cluster.ruleTotal | items"
+        columns:
+          - title: "{{ t('ruleType') }}"
+            value: "{{ t('type.' ~ (row[0] | lower), default=row[0]) }}"
+          - title: "{{ t('ruleCount') }}"
+            value: "{{ row[1] }}"
+          - title: "{{ t('issueCount') }}"
+            value: "{{ found | selectattr('type', 'equalto', row[0]) | list | length }}"
+
+      - kind: table
+        when: "cluster.opa.resourceResults is defined and cluster.opa.resourceResults is not none"
+        level: "tableLevel"
+        title: "{{ t('type.opa') }} ({{ found | selectattr('type', 'equalto', 'opa') | list | length }})"
+        rows: "found | selectattr('type', 'equalto', 'opa')"
+        columns:
+          - { title: Name, value: "{{ row.name | dash }}" }
+          - { title: Kind, value: "{{ row.resource | dash }}" }
+          - { title: NameSpace, value: "{{ row.namespace | dash }}" }
+          - { title: Message, value: "{{ row.message | dash }}" }
+          - { title: Reason, value: "{{ row.details.reason | dash }}" }
+          - { title: Level, value: "{{ row.level | dash }}" }
+
+      - kind: table
+        when: "cluster.prometheus | length > 0"
+        level: "tableLevel"
+        title: "{{ t('type.promql') }} ({{ found | selectattr('type', 'equalto', 'promQL') | list | length }})"
+        rows: "found | selectattr('type', 'equalto', 'promQL')"
+        columns:
+          - { title: name, value: "{{ row.name | dash }}" }
+          - { title: result, value: "{{ row.message | dash }}" }
+
+      - kind: table
+        when: "cluster.fileChange is not none"
+        level: "tableLevel"
+        title: "{{ t('type.filechange') }} ({{ found | selectattr('type', 'equalto', 'filechange') | list | length }})"
+        rows: "found | selectattr('type', 'equalto', 'filechange')"
+        columns:
+          - { title: name, value: "{{ row.name | dash }}" }
+          - { title: path, value: "{{ row.details.path | dash }}" }
+          - { title: nodeName, value: "{{ row.node | dash }}" }
+          - { title: value, value: "{{ row.message | dash }}" }
+          - { title: level, value: "{{ row.level | dash }}" }
+
+      - kind: table
+        when: "cluster.fileFilter is not none"
+        level: "tableLevel"
+        title: "{{ t('type.filefilter') }} ({{ found | selectattr('type', 'equalto', 'filefilter') | list | length }})"
+        rows: "found | selectattr('type', 'equalto', 'filefilter')"
+        columns:
+          - { title: name, value: "{{ row.name | dash }}" }
+          - { title: Path, value: "{{ row.details.path | dash }}" }
+          - { title: nodeName, value: "{{ row.node | dash }}" }
+          - { title: Issues, value: "{{ row.message | dash }}" }
+          - { title: level, value: "{{ row.level | dash }}" }
+
+      - kind: table
+        when: "cluster.sysctl is not none"
+        level: "tableLevel"
+        title: "{{ t('type.sysctl') }} ({{ found | selectattr('type', 'equalto', 'sysctl') | list | length }})"
+        rows: "found | selectattr('type', 'equalto', 'sysctl')"
+        columns:
+          - { title: name, value: "{{ row.name | dash }}" }
+          - { title: nodeName, value: "{{ row.node | dash }}" }
+          - { title: value, value: "{{ row.message | dash }}" }
+
+      - kind: table
+        when: "cluster.systemd is not none"
+        level: "tableLevel"
+        title: "{{ t('type.systemd') }} ({{ found | selectattr('type', 'equalto', 'systemd') | list | length }})"
+        rows: "found | selectattr('type', 'equalto', 'systemd')"
+        columns:
+          - { title: name, value: "{{ row.name | dash }}" }
+          - { title: nodeName, value: "{{ row.node | dash }}" }
+          - { title: value, value: "{{ row.message | dash }}" }
+
+      - kind: table
+        when: "cluster.command is not none"
+        level: "tableLevel"
+        title: "{{ t('type.customcommand') }} ({{ found | selectattr('type', 'equalto', 'customcommand') | list | length }})"
+        rows: "found | selectattr('type', 'equalto', 'customcommand')"
+        columns:
+          - { title: name, value: "{{ row.name | dash }}" }
+          - { title: nodeName, value: "{{ row.node | dash }}" }
+          - { title: command, value: "{{ row.details.command | dash }}" }
+          - { title: value, value: "{{ row.message | dash }}" }
+
+      - kind: table
+        when: "cluster.nodeInfo is not none"
+        level: "tableLevel"
+        title: "{{ t('type.nodeinfo') }} ({{ found | selectattr('type', 'equalto', 'nodeinfo') | list | length }})"
+        rows: "found | selectattr('type', 'equalto', 'nodeinfo')"
+        columns:
+          - { title: name, value: "{{ row.name | dash }}" }
+          - { title: nodeName, value: "{{ row.node | dash }}" }
+          - { title: resourcesType, value: "{{ row.details.resourcesType | dash }}" }
+          - { title: mount, value: "{{ row.details.mount | dash }}" }
+          - { title: value, value: "{{ row.message | dash }}" }
+
+      - kind: table
+        when: "cluster.serviceConnect is not none"
+        level: "tableLevel"
+        title: "{{ t('type.serviceconnect') }} ({{ found | selectattr('type', 'equalto', 'serviceconnect') | list | length }})"
+        rows: "found | selectattr('type', 'equalto', 'serviceconnect')"
+        columns:
+          - { title: name, value: "{{ row.name | dash }}" }
+          - { title: namespace, value: "{{ row.namespace | dash }}" }
+          - { title: endpoint, value: "{{ row.details.endpoint | dash }}" }
+
+      - kind: table
+        when: "cluster.component is not none"
+        level: "tableLevel"
+        title: "{{ t('type.component') }} ({{ found | selectattr('type', 'equalto', 'component') | list | length }})"
+        rows: "found | selectattr('type', 'equalto', 'component')"
+        columns:
+          - { title: name, value: "{{ row.name | dash }}" }
+          - { title: level, value: "{{ row.level | dash }}" }

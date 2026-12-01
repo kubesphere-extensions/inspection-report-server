@@ -1,0 +1,112 @@
+use std::{sync::Arc, time::Duration};
+
+use inspection_report_server::{
+    cache::ReportCache,
+    config::Config,
+    engine::Engine,
+    error::{Error, Result},
+    nexus::NexusClient,
+    pdf::PdfRenderer,
+    server::{AppState, router},
+    template::registry::{CustomSource, Registry, watch},
+};
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    let config = Config::load()?;
+
+    let engine = Arc::new(Engine::new(config.render.limits()));
+    let registry = Arc::new(Registry::new(engine.clone(), config.templates.max_bytes)?);
+    if let Some(dir) = &config.templates.dir {
+        registry.replace(read_dir_templates(dir)?);
+        registry.set_ready();
+    } else if config.templates.watch {
+        let client = kube::Client::try_default()
+            .await
+            .map_err(|error| Error::internal(format!("cannot reach Kubernetes: {error}")))?;
+        let namespace = config
+            .templates
+            .namespace
+            .clone()
+            .unwrap_or_else(|| client.default_namespace().to_owned());
+        tokio::spawn(watch(client, namespace, registry.clone()));
+    } else {
+        registry.set_ready();
+    }
+
+    let fonts = config.fonts.dirs.clone();
+    let max_logo_bytes = config.render.max_logo_bytes;
+    let pdf = tokio::task::spawn_blocking(move || PdfRenderer::new(&fonts, max_logo_bytes))
+        .await
+        .map_err(|error| Error::internal(format!("loading fonts failed: {error}")))?;
+
+    let state = AppState {
+        engine,
+        registry,
+        source: Arc::new(NexusClient::new(
+            &config.nexus.url,
+            Duration::from_secs(config.nexus.timeout_seconds),
+        )?),
+        cache: ReportCache::new(config.cache.capacity),
+        pdf: Arc::new(pdf),
+    };
+
+    let address = format!("{}:{}", config.server.host, config.server.port);
+    let listener = tokio::net::TcpListener::bind(&address)
+        .await
+        .map_err(|error| Error::internal(format!("cannot listen on {address}: {error}")))?;
+    tracing::info!(%address, "inspection report server is listening");
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(shutdown())
+        .await
+        .map_err(|error| Error::internal(format!("server failed: {error}")))
+}
+
+/// Custom templates from `*.yaml` files, named by file stem.
+fn read_dir_templates(dir: &std::path::Path) -> Result<Vec<CustomSource>> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|error| Error::internal(format!("cannot read {}: {error}", dir.display())))?;
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        items.push(CustomSource {
+            name: name.to_owned(),
+            source: std::fs::read_to_string(&path).ok(),
+            version: "file".to_owned(),
+            default_label: false,
+        });
+    }
+    Ok(items)
+}
+
+async fn shutdown() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
