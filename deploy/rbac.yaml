@@ -1,4 +1,6 @@
-# The server only reads report template ConfigMaps in its own namespace.
+# The server reads report template ConfigMaps in its own namespace and
+# writes them for the template endpoints. RBAC cannot select by label; the
+# server only changes ConfigMaps that carry the report template label.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -13,7 +15,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

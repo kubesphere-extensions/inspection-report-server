@@ -47,9 +47,14 @@ APP_TEMPLATES__DIR=./examples/templates cargo run
 | `POST /previews`              | 同 `/contexts`，另加 `source`（模板 YAML）                | 用未保存的模板试算                         |
 | `GET /templates`              | -                                                         | 模板列表与状态                             |
 | `GET /templates/{name}`       | -                                                         | 模板内容                                   |
+| `POST /templates`             | `{ name, source }`                                        | 校验后新建自定义模板，返回 201 与模板内容  |
+| `PUT /templates/{name}`       | `{ source, version? }`                                    | 校验后更新自定义模板，返回模板内容         |
+| `DELETE /templates/{name}`    | -                                                         | 删除自定义模板，返回 204                   |
 | `GET /healthz`、`GET /readyz` | -                                                         | 存活与就绪（模板加载完成后就绪），不带前缀 |
 
 `template` 未指定时使用平台默认模板，指定的模板不存在时返回 404。请求体默认不超过 32 MiB（`server.max_body_bytes`）。
+
+模板写接口把模板写入带模板标签的 ConfigMap，写入成功后立即生效；内置模板不可修改或删除（409），模板不合法时返回 400 与 `issues`。以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
 
 ## 部署
 
@@ -57,7 +62,7 @@ APP_TEMPLATES__DIR=./examples/templates cargo run
 
 | 文件                              | 内容                                                                                                                                                                             |
 | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rbac.yaml`                       | ServiceAccount 与 Role，只读本命名空间的 ConfigMap（自定义模板）                                                                                                                 |
+| `rbac.yaml`                       | ServiceAccount 与 Role，读写本命名空间的 ConfigMap（自定义模板）                                                                                                                 |
 | `service.yaml`、`deployment.yaml` | ClusterIP Service 与 Deployment                                                                                                                                                  |
 | `apiservice.yaml`                 | 注册到 Nexus 的 `APIService`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）                                                                                |
 | `entry.yaml`                      | 入口 `GlobalRole` 与 `GlobalRoleBinding`：所有已登录用户（`system:authenticated`）可调用 `POST /reports`、`POST /reports/export`，以及 `GET /templates`、`GET /templates/{name}` |
@@ -76,12 +81,12 @@ kubectl patch apiservice.service.nexus.kubesphere.io inspection-report \
   --subresource=status --type=merge -p '{"status":{"state":"Available"}}'
 ```
 
-`previews`、`contexts` 和第二期的模板写接口不在入口规则内，只有 `global-admin` 这类拥有相应权限的角色可以访问。预览会渲染调用者提交的任意模板，应只开放给平台管理员。
+`previews`、`contexts` 和模板写接口（`templates` 的 `create`、`update`、`delete`）不在入口规则内，只有 `global-admin` 这类拥有相应权限的角色可以访问。预览会渲染调用者提交的任意模板，应只开放给平台管理员。
 
 ## 部署要点
 
 - 服务只以 ClusterIP 暴露，经 Nexus 转发访问。服务只提供 HTTP，而 `APIService` 的 `spec.service` 固定使用 HTTPS，所以用 `spec.url` 指向 `http://<service>.<namespace>.svc:8080`；改命名空间时要同步修改 `apiservice.yaml`。
-- 服务不访问 Nexus 巡检 API，不需要配置其地址。服务账号只需要在模板所在命名空间 `get`、`list`、`watch` ConfigMap。
+- 服务不访问 Nexus 巡检 API，不需要配置其地址。服务账号在模板所在命名空间 `get`、`list`、`watch` ConfigMap，并以自身身份 `create`、`update`、`delete` ConfigMap 来执行模板写接口；Kubernetes RBAC 不能按标签授权，服务只改动带模板标签的 ConfigMap。谁能调用写接口由 Nexus 入口鉴权决定。
 - 镜像 `hub.kubesphere.com.cn/kubesphere/inspection-report-server`，支持 amd64 与 arm64；推送 main 时发布 `main`、`sha-<short>`，推送 `v*` tag 时发布 `<version>`、`<major>.<minor>`、`latest`。
 - 默认镜像基于 `gcr.io/distroless/cc-debian13:nonroot`，没有 shell；排查问题时改用同版本加 `-debug` 后缀的镜像（如 `1.2.3-debug`），基于 `debian:trixie-slim`，二进制和字体相同。两者都以 UID 65532 运行。
 - 镜像内置 `fonts-noto-cjk` 以渲染中文 PDF，见 [Dockerfile](Dockerfile)。

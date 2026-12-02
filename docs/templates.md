@@ -6,13 +6,34 @@
 
 ## 部署
 
-模板放在报告服务所在命名空间、带 `inspection.nexus.kubesphere.io/report-template: "true"` 标签的 ConfigMap 中，内容在 `data["template.yaml"]`，ConfigMap 名称即模板名。示例见 [`examples/template-configmap.yaml`](../examples/template-configmap.yaml)。
+模板放在报告服务所在命名空间、带 `inspection.nexus.kubesphere.io/report-template: "true"` 标签的 ConfigMap 中，内容在 `data["template.yaml"]`，ConfigMap 名称即模板名。示例见 [`examples/template-configmap.yaml`](../examples/template-configmap.yaml)。可以用 kubectl/Helm 直接维护 ConfigMap，也可以调用报告服务的模板写接口（见下文「通过接口维护」）。
 
 - `kubectl apply` 或 Helm 更新后，报告服务通过 watch 在数秒内生效，不需要重启。
 - 加 `inspection.nexus.kubesphere.io/default-template: "true"` 标签设为平台默认模板；没有时使用内置 `generic`。多个模板带该标签时按名称取第一个，模板列表会提示冲突。
 - `generic`、`customized` 是内置模板名，同名 ConfigMap 会被忽略。
 - 模板加载失败时保留上一个可用版本继续渲染，`GET /kapis/inspection-report.nexus.kubesphere.io/v1alpha1/templates` 中该模板状态为 `stale` 并列出问题；从未成功加载的模板状态为 `failed`。
 - 报告请求以 `template` 字段选择模板，未指定时使用平台默认模板；控制台负责记录巡检任务选用的模板并在请求中带上。
+
+### 通过接口维护
+
+写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限（默认只有 `global-admin`），请求体的 JSON Schema 见 `schemas/template-*-request.schema.json`。保存前做与预览相同的校验（YAML 结构与表达式语法），不合法时返回 400 与 `issues`，不会写入。变量沿用下文「调试」一节：
+
+```bash
+# 新建：name 即 ConfigMap 名称，只能用小写字母、数字、- 和 .，返回 201
+jq -n --rawfile s template.yaml '{name: "node-load", source: $s}' |
+  curl -sH "$AUTH" -H 'Content-Type: application/json' -X POST "$REPORT/templates" -d @-
+# 更新：version 取自 GET /templates/{name}，模板在此之后被改过时返回 409；省略则直接覆盖
+jq -n --rawfile s template.yaml --arg v "$VERSION" '{source: $s, version: $v}' |
+  curl -sH "$AUTH" -H 'Content-Type: application/json' -X PUT "$REPORT/templates/node-load" -d @-
+# 删除，返回 204
+curl -sH "$AUTH" -X DELETE "$REPORT/templates/node-load"
+```
+
+- 写入成功即生效，随后的报告请求可直接使用。
+- 更新只替换模板内容，保留 ConfigMap 的其他标签（如默认模板标签）。
+- 内置模板不可更新或删除，新建时也不能使用内置模板名，均返回 409；名称已被其他 ConfigMap 占用时同样返回 409。接口只改动带模板标签的 ConfigMap，不带该标签的同名 ConfigMap 视为不存在。
+- 报告服务以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
+- 删除不检查巡检任务是否引用该模板；之后指定该模板的报告请求返回 404。
 
 ## 调试
 

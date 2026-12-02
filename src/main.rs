@@ -6,7 +6,10 @@ use inspection_report_server::{
     error::{Error, Result},
     pdf::PdfRenderer,
     server::{AppState, router},
-    template::registry::{CustomSource, Registry, watch},
+    template::{
+        registry::{CustomSource, Registry, watch},
+        store::{ConfigMapStore, TemplateStore},
+    },
 };
 use tracing_subscriber::EnvFilter;
 
@@ -22,6 +25,8 @@ async fn main() -> Result<()> {
 
     let engine = Arc::new(Engine::new(config.render.limits()));
     let registry = Arc::new(Registry::new(engine.clone(), config.templates.max_bytes)?);
+    // Templates read from a directory or not at all cannot be written.
+    let mut store: Option<Arc<dyn TemplateStore>> = None;
     if let Some(dir) = &config.templates.dir {
         registry.replace(read_dir_templates(dir)?);
         registry.set_ready();
@@ -34,6 +39,7 @@ async fn main() -> Result<()> {
             .namespace
             .clone()
             .unwrap_or_else(|| client.default_namespace().to_owned());
+        store = Some(Arc::new(ConfigMapStore::new(client.clone(), &namespace)));
         tokio::spawn(watch(client, namespace, registry.clone()));
     } else {
         registry.set_ready();
@@ -49,6 +55,7 @@ async fn main() -> Result<()> {
         engine,
         registry,
         pdf: Arc::new(pdf),
+        store,
     };
 
     let address = format!("{}:{}", config.server.host, config.server.port);

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of `POST /templates`.",
+  "properties": {
+    "name": {
+      "description": "Template name, which names its ConfigMap: lowercase letters, digits,\n`-` and `.`, at most 253 characters. Built-in names are taken.",
+      "type": "string"
+    },
+    "source": {
+      "description": "The template, as YAML.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "name",
+    "source"
+  ],
+  "title": "CreateTemplateBody",
+  "type": "object"
+}

@@ -19,7 +19,7 @@ use kube::{
 };
 use serde::Serialize;
 
-use super::{BUILTIN_TEMPLATES, FALLBACK_TEMPLATE, ReportTemplate, parse};
+use super::{BUILTIN_TEMPLATES, FALLBACK_TEMPLATE, ReportTemplate, is_builtin_name, parse};
 use crate::{
     document::TemplateRef,
     engine::Engine,
@@ -178,9 +178,7 @@ impl Registry {
     }
 
     fn is_builtin(name: &str) -> bool {
-        let reserved = BUILTIN_TEMPLATES
-            .iter()
-            .any(|(builtin, _)| *builtin == name);
+        let reserved = is_builtin_name(name);
         if reserved {
             tracing::warn!(template = %name, "a ConfigMap takes the name of a built-in template and is ignored");
         }
