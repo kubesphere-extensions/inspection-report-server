@@ -1,0 +1,15 @@
+# Reached only through Nexus, so it stays a ClusterIP Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: inspection-report-server
+  namespace: service-inspection
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: inspection-report-server
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP

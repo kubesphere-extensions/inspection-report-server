@@ -1,0 +1,53 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inspection-report-server
+  namespace: service-inspection
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: inspection-report-server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: inspection-report-server
+    spec:
+      serviceAccountName: inspection-report-server
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+      containers:
+        - name: inspection-report-server
+          image: hub.kubesphere.com.cn/kubesphere/inspection-report-server
+          imagePullPolicy: Always
+          env:
+            - name: RUST_LOG
+              value: info
+          ports:
+            - name: http
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+          # Ready once the templates have loaded.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            # Fonts are memory-mapped and must not change while mapped.
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
