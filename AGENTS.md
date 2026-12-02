@@ -7,7 +7,7 @@
 - `src/engine/`: evaluates templates with MiniJinja; `filters.rs` and `helpers.rs` hold template filters and functions, `format.rs` the JavaScript-compatible number formatting.
 - `src/document.rs`: the `ReportDocument` contract; `src/pdf.rs` renders it to Typst and PDF.
 - `src/server.rs`: HTTP API, which takes inspection records in request bodies and calls no other service; `src/record.rs`: the KubeEye objects the frontend submits (the input contract).
-- `schemas/`: generated JSON Schemas; `docs/`: design and template guide.
+- `schemas/`: generated JSON Schemas; `docs/`: design and template guide; `deploy/`: kustomize manifests, including the Nexus `APIService` and entry `GlobalRole`.
 
 ## Rules
 

@@ -1,0 +1,30 @@
+# The server only reads report template ConfigMaps in its own namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: inspection-report-server
+  namespace: service-inspection
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: inspection-report-server
+  namespace: service-inspection
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: inspection-report-server
+  namespace: service-inspection
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: inspection-report-server
+subjects:
+  - kind: ServiceAccount
+    name: inspection-report-server
+    namespace: service-inspection

@@ -1,0 +1,24 @@
+# Deploys the report server into the namespace of the inspection service
+# and registers it with Nexus. Apply with `kubectl apply -k deploy/`, then
+# mark the APIService available as README.md describes.
+#
+# Namespaced objects name service-inspection themselves: kustomize's
+# namespace field would also stamp it on the cluster-scoped Nexus objects,
+# and the APIService URL names it anyway.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs:
+      app.kubernetes.io/name: inspection-report-server
+      app.kubernetes.io/part-of: inspection
+    includeSelectors: false
+resources:
+  - rbac.yaml
+  - service.yaml
+  - deployment.yaml
+  - apiservice.yaml
+  - entry.yaml
+images:
+  # Use a `-debug` tag, such as main-debug, for an image with a shell.
+  - name: hub.kubesphere.com.cn/kubesphere/inspection-report-server
+    newTag: main

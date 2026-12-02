@@ -1,0 +1,14 @@
+# Registers the API with Nexus, which forwards
+# /kapis/inspection-report.nexus.kubesphere.io/v1alpha1/... unchanged; the
+# server serves that path (server.base_path). The server speaks plain HTTP,
+# so it is reached through spec.url: spec.service always means HTTPS.
+# Nexus forwards only once status.state is Available, which applying this
+# does not set; see README.md.
+apiVersion: service.nexus.kubesphere.io/v1alpha1
+kind: APIService
+metadata:
+  name: inspection-report
+spec:
+  group: inspection-report.nexus.kubesphere.io
+  version: v1alpha1
+  url: http://inspection-report-server.service-inspection.svc:8080

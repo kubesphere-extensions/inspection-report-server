@@ -51,9 +51,36 @@ APP_TEMPLATES__DIR=./examples/templates cargo run
 
 `template` 未指定时使用平台默认模板，指定的模板不存在时返回 404。请求体默认不超过 32 MiB（`server.max_body_bytes`）。
 
+## 部署
+
+[deploy/](deploy/) 是 kustomize 清单，部署到巡检服务的命名空间 `service-inspection`：
+
+| 文件                              | 内容                                                                                                                                                                             |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rbac.yaml`                       | ServiceAccount 与 Role，只读本命名空间的 ConfigMap（自定义模板）                                                                                                                 |
+| `service.yaml`、`deployment.yaml` | ClusterIP Service 与 Deployment                                                                                                                                                  |
+| `apiservice.yaml`                 | 注册到 Nexus 的 `APIService`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）                                                                                |
+| `entry.yaml`                      | 入口 `GlobalRole` 与 `GlobalRoleBinding`：所有已登录用户（`system:authenticated`）可调用 `POST /reports`、`POST /reports/export`，以及 `GET /templates`、`GET /templates/{name}` |
+
+镜像 tag 在 `kustomization.yaml` 的 `images` 中修改，默认 `main`。
+
+```bash
+kubectl apply -k deploy/
+kubectl -n service-inspection rollout status deploy/inspection-report-server
+```
+
+Nexus 只在 `APIService` 的 `status.state` 为 `Available` 时转发。apply 不会设置这个状态，需要在服务就绪后置位；升级、重启或缩容后也要确认它仍然正确：
+
+```bash
+kubectl patch apiservice.service.nexus.kubesphere.io inspection-report \
+  --subresource=status --type=merge -p '{"status":{"state":"Available"}}'
+```
+
+`previews`、`contexts` 和第二期的模板写接口不在入口规则内，只有 `global-admin` 这类拥有相应权限的角色可以访问。预览会渲染调用者提交的任意模板，应只开放给平台管理员。
+
 ## 部署要点
 
-- 服务只以 ClusterIP 暴露，经 Nexus 转发访问：注册 `APIService`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）。服务只提供 HTTP，须用 `spec.url` 指向 `http://<service>.<namespace>.svc:8080`，并在服务就绪后把 `status.state` 置为 `Available`。
+- 服务只以 ClusterIP 暴露，经 Nexus 转发访问。服务只提供 HTTP，而 `APIService` 的 `spec.service` 固定使用 HTTPS，所以用 `spec.url` 指向 `http://<service>.<namespace>.svc:8080`；改命名空间时要同步修改 `apiservice.yaml`。
 - 服务不访问 Nexus 巡检 API，不需要配置其地址。服务账号只需要在模板所在命名空间 `get`、`list`、`watch` ConfigMap。
 - 镜像 `hub.kubesphere.com.cn/kubesphere/inspection-report-server`，支持 amd64 与 arm64；推送 main 时发布 `main`、`sha-<short>`，推送 `v*` tag 时发布 `<version>`、`<major>.<minor>`、`latest`。
 - 默认镜像基于 `gcr.io/distroless/cc-debian13:nonroot`，没有 shell；排查问题时改用同版本加 `-debug` 后缀的镜像（如 `1.2.3-debug`），基于 `debian:trixie-slim`，二进制和字体相同。两者都以 UID 65532 运行。

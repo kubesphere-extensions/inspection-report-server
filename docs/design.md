@@ -214,7 +214,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 ### Nexus 后端
 
-- 以 `APIService` 转发报告服务（已注册，见 README 的部署要点），入口鉴权决定谁能调用报告、预览与模板接口。
+- 以 `APIService` 转发报告服务，入口鉴权决定谁能调用报告、预览与模板接口。清单见 `deploy/`：入口 `GlobalRole` 为所有已登录用户放行 `reports`（`create`）与 `templates`（`get`、`list`）；预览、数据上下文与第二期的模板写接口只对拥有相应权限的角色（如 `global-admin`）开放。
 - 提供每个集群原始 `InspectResult` 的透传，暂定 `GET tasks/{name}/report?type=json` 返回 `{ items: [{ cluster, provider?, result?, error? }] }`。KubeEye 只有单条读取支持 `type=json`，后端按记录的集群逐个读取。
 - 若控制台以巡检任务注解记录所选模板，巡检任务的创建与编辑接口需保存并返回该注解。
 - 确认全局管理员身份可写报告服务命名空间的 ConfigMap（第二期）。
@@ -271,5 +271,5 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 - `type=json` 透传接口的最终路径与形状。
 - 全局管理员写 ConfigMap 的权限（第二期）。
-- Nexus 对 `POST /previews` 的授权。预览接受请求体中的完整模板，报告服务不检查模板管理权限；转发时应只允许可管理模板的用户（平台管理员）访问。
+- 由哪些平台角色访问预览、数据上下文与模板写接口（第二期模板菜单）。目前只有 `global-admin` 可以访问；预览会渲染调用者提交的任意模板，报告服务不检查模板管理权限，应只开放给可管理模板的用户。
 - 第二期写模板的身份：报告服务不再使用调用者 token，可改用自身服务账号写 ConfigMap、由 Nexus 入口鉴权限定调用者，或由 Nexus 转发调用者身份。
