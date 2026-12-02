@@ -4,7 +4,8 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-  pull_request:
+  # Pull requests are covered by ci.yml (lint and test); images are built
+  # only to publish them.
   workflow_dispatch:
 
 permissions:
@@ -13,12 +14,12 @@ permissions:
 env:
   REGISTRY: hub.kubesphere.com.cn
   IMAGE_NAME: kubesphere/inspection-report-server
-  # Only main and v* tags publish, whether pushed or run by hand; anything
-  # else, pull requests included, only builds. Keep merge.if in sync.
+  # Only main and v* tags publish, whether pushed or run by hand; a manual
+  # run on any other ref only builds. Keep merge.if in sync.
   PUBLISH: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
 
 concurrency:
-  group: image-${{ github.event.pull_request.number || github.ref }}
+  group: image-${{ github.ref }}
   # Never cancel a release build.
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
