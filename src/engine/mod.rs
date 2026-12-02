@@ -398,8 +398,15 @@ pub const MAX_LOGO_SIDE: u32 = 4096;
 /// and of the SVG filters it rasterizes, together.
 pub const MAX_LOGO_PIXELS: u64 = MAX_LOGO_SIDE as u64 * MAX_LOGO_SIDE as u64;
 
-/// How much svg2pdf scales a region it rasterizes for SVG filters.
-const FILTER_RASTER_SCALE: f64 = 1.5;
+/// How much krilla, Typst's PDF backend, scales up the region of an SVG
+/// filter it rasterizes, beyond the scale the region shows at.
+const FILTER_RASTER_SCALE: f32 = 4.0;
+
+/// Most pixels krilla rasterizes a filtered region to on either side.
+const FILTER_RASTER_SIDE: f32 = 5000.0;
+
+/// How much larger than its canvas resvg lets a layer grow, by area.
+const RESVG_LAYER_AREA: f64 = 25.0;
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
@@ -433,7 +440,7 @@ fn decode_raster(format: image::ImageFormat, bytes: &[u8]) -> Result<u64, String
 
 /// Parses an SVG logo the way Typst exports it, never reading the files it
 /// names. Compressed SVG inflates without a bound, so it is refused, also
-/// in the images an SVG embeds, and Typst never sees it on export. svg2pdf
+/// in the images an SVG embeds, and Typst never sees it on export. krilla
 /// decodes the embedded images and rasterizes filters, so they share the
 /// pixel budget of a logo.
 fn parse_svg(bytes: &[u8]) -> Result<usvg::Tree, String> {
@@ -470,7 +477,10 @@ fn parse_svg(bytes: &[u8]) -> Result<usvg::Tree, String> {
     let embedded = embedded
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner)?;
-    if embedded as f64 + filter_pixels(tree.root()) > MAX_LOGO_PIXELS as f64 {
+    // Points per SVG unit at the largest size a report shows the logo.
+    let shown = crate::pdf::LOGO_HEIGHT / tree.size().height();
+    let filters = filter_pixels(tree.root(), usvg::Transform::from_scale(shown, shown));
+    if embedded as f64 + filters > MAX_LOGO_PIXELS as f64 {
         return Err(format!(
             "the logo needs more than {MAX_LOGO_PIXELS} pixels for its images and filters"
         ));
@@ -478,7 +488,7 @@ fn parse_svg(bytes: &[u8]) -> Result<usvg::Tree, String> {
     Ok(tree)
 }
 
-/// Pixels svg2pdf decodes for an image an SVG logo embeds. usvg reads the
+/// Pixels krilla decodes for an image an SVG logo embeds. usvg reads the
 /// rest as nested SVG, whose filters count with the others, or skips it.
 fn embedded_pixels(mime: &str, data: &[u8]) -> Result<u64, String> {
     use image::ImageFormat::{Gif, Jpeg, Png, WebP};
@@ -496,29 +506,140 @@ fn embedded_pixels(mime: &str, data: &[u8]) -> Result<u64, String> {
         },
         _ => return Ok(0),
     };
-    if format == WebP {
-        return Err("the logo embeds a WebP image, which the PDF cannot show".to_owned());
-    }
     decode_raster(format, data)
         .map_err(|error| format!("the logo embeds an image that is not readable: {error}"))
 }
 
-/// Pixels svg2pdf rasterizes to export the filters of a group and of all
-/// it holds: each filtered region in its parent's units, scaled up.
-fn filter_pixels(group: &usvg::Group) -> f64 {
+/// Pixels krilla rasterizes to export the filters of a group and of all it
+/// holds, as `krilla-svg` draws them. `ts` is the transform of the content
+/// stream the group draws into: krilla scales a filtered region by how
+/// large it shows there, and starts a stream with no transform for an
+/// isolated group, a mask, a clip path it cannot express natively and a
+/// pattern.
+fn filter_pixels(group: &usvg::Group, ts: usvg::Transform) -> f64 {
+    if !group.filters().is_empty() {
+        return rasterized_filter_pixels(group, ts);
+    }
+    let mut pixels = 0.0;
+    if let Some(clip_path) = group.clip_path() {
+        pixels += clip_path_filter_pixels(clip_path);
+    }
+    if let Some(mask) = group.mask() {
+        pixels += mask_filter_pixels(mask);
+    }
+    let isolated = group.isolate()
+        || group.opacity() != usvg::Opacity::ONE
+        || group.mask().is_some()
+        || group.blend_mode() != usvg::BlendMode::Normal;
+    let ts = if isolated {
+        usvg::Transform::identity()
+    } else {
+        ts.pre_concat(group.transform())
+    };
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(child) => pixels += filter_pixels(child, ts),
+            usvg::Node::Image(image) => {
+                if let usvg::ImageKind::SVG(tree) = image.kind() {
+                    pixels += filter_pixels(tree.root(), ts);
+                }
+            }
+            // Patterns, each drawn in a stream of its own.
+            usvg::Node::Path(_) | usvg::Node::Text(_) => node.subroots(|root| {
+                pixels += filter_pixels(root, usvg::Transform::identity());
+            }),
+        }
+    }
+    pixels
+}
+
+fn clip_path_filter_pixels(clip_path: &usvg::ClipPath) -> f64 {
+    filter_pixels(clip_path.root(), clip_path.transform())
+        + clip_path.clip_path().map_or(0.0, clip_path_filter_pixels)
+}
+
+fn mask_filter_pixels(mask: &usvg::Mask) -> f64 {
+    filter_pixels(mask.root(), usvg::Transform::identity())
+        + mask.mask().map_or(0.0, mask_filter_pixels)
+}
+
+/// Pixels of the image krilla rasterizes a filtered group into with resvg,
+/// and of the filters resvg rasterizes within it.
+fn rasterized_filter_pixels(group: &usvg::Group, ts: usvg::Transform) -> f64 {
+    let bbox = group.layer_bounding_box();
+    let (Some(region), Some(shown)) = (
+        bbox.transform(group.transform()),
+        bbox.transform(ts)
+            .and_then(|shown| shown.transform(group.transform())),
+    ) else {
+        return 0.0;
+    };
+    let scale = ((shown.width() / region.width()).max(shown.height() / region.height())
+        * FILTER_RASTER_SCALE)
+        .min(FILTER_RASTER_SIDE / region.width())
+        .min(FILTER_RASTER_SIDE / region.height());
+    let canvas =
+        f64::from((region.width() * scale).round()) * f64::from((region.height() * scale).round());
+    let mut pixels = canvas;
+    let ts = usvg::Transform::from_scale(scale, scale).pre_concat(group.transform());
+    group_subroots(group, &mut |root| {
+        pixels += nested_filter_pixels(root, ts, canvas)
+    });
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(child) => pixels += nested_filter_pixels(child, ts, canvas),
+            // Patterns, nested SVG and the shapes of text.
+            _ => node.subroots(|root| pixels += nested_filter_pixels(root, ts, canvas)),
+        }
+    }
+    pixels
+}
+
+/// The clip paths, masks and filter images of a group, as
+/// `usvg::Node::subroots` gives them for a group node.
+fn group_subroots(group: &usvg::Group, f: &mut dyn FnMut(&usvg::Group)) {
+    if let Some(clip_path) = group.clip_path() {
+        f(clip_path.root());
+        if let Some(clip_path) = clip_path.clip_path() {
+            f(clip_path.root());
+        }
+    }
+    if let Some(mask) = group.mask() {
+        f(mask.root());
+        if let Some(mask) = mask.mask() {
+            f(mask.root());
+        }
+    }
+    for filter in group.filters() {
+        for primitive in filter.primitives() {
+            if let usvg::filter::Kind::Image(image) = primitive.kind() {
+                f(image.root());
+            }
+        }
+    }
+}
+
+/// Pixels resvg rasterizes for the filters of a group and of all it holds,
+/// drawing it with `ts` onto a canvas of `canvas` pixels: each filtered
+/// region as large as it shows, but at most what resvg lets a layer take.
+fn nested_filter_pixels(group: &usvg::Group, ts: usvg::Transform, canvas: f64) -> f64 {
+    let ts = ts.pre_concat(group.transform());
     let mut pixels = 0.0;
     if !group.filters().is_empty()
-        && let Some(region) = group.layer_bounding_box().transform(group.transform())
+        && let Some(region) = group.layer_bounding_box().transform(ts)
     {
         pixels +=
-            f64::from(region.width()) * f64::from(region.height()) * FILTER_RASTER_SCALE.powi(2);
+            (f64::from(region.width()) * f64::from(region.height())).min(RESVG_LAYER_AREA * canvas);
     }
+    group_subroots(group, &mut |root| {
+        pixels += nested_filter_pixels(root, ts, canvas)
+    });
     for node in group.children() {
-        if let usvg::Node::Group(child) = node {
-            pixels += filter_pixels(child);
+        match node {
+            usvg::Node::Group(child) => pixels += nested_filter_pixels(child, ts, canvas),
+            // Patterns, nested SVG and the shapes of text.
+            _ => node.subroots(|root| pixels += nested_filter_pixels(root, ts, canvas)),
         }
-        // Clip paths, masks, patterns and nested SVG.
-        node.subroots(|root| pixels += filter_pixels(root));
     }
     pixels
 }

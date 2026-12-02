@@ -7,14 +7,19 @@
 
 use std::path::{Path, PathBuf};
 
-use typst::{foundations::Bytes, layout::PagedDocument, text::Font};
+use typst::{foundations::Bytes, text::Font};
 use typst_as_lib::TypstEngine;
+use typst_layout::PagedDocument;
 
 use crate::{
     document::{ReportBlock, ReportDocument, ReportTable, ReportText},
     engine::decode_logo,
     error::{Error, Result},
 };
+
+/// Height of the logo on the cover, in points; the header shows it at half
+/// that. Logo checks size the SVG filters they bound by it.
+pub const LOGO_HEIGHT: f32 = 36.0;
 
 pub struct PdfRenderer {
     fonts: Vec<Font>,
@@ -349,7 +354,7 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
         ];
         if let Some(path) = logo {
             cover.push(format!(
-                "#align(center, image({}, height: 4em))",
+                "#align(center, image({}, height: {LOGO_HEIGHT}pt))",
                 typst_string(path)
             ));
             cover.push("#v(2em)".into());
@@ -378,8 +383,9 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
         parts.push(cover.join("\n"));
     } else if let Some(path) = logo {
         parts.push(format!(
-            "#align(right, image({}, height: 2em))",
-            typst_string(path)
+            "#align(right, image({}, height: {}pt))",
+            typst_string(path),
+            LOGO_HEIGHT / 2.0
         ));
     }
     if pdf.toc {
@@ -401,7 +407,7 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::document::{PdfOptions, REPORT_DOCUMENT_VERSION, TemplateRef};
 
