@@ -18,7 +18,7 @@
     "Notice": {
       "properties": {
         "code": {
-          "description": "Stable identifier, such as `templateNotFound`.",
+          "description": "Stable identifier, such as `renderTimeout`.",
           "type": "string"
         },
         "message": {

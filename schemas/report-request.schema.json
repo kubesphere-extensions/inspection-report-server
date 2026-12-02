@@ -1,0 +1,236 @@
+{
+  "$defs": {
+    "ClusterResultDto": {
+      "description": "The KubeEye result of one cluster of a record.",
+      "properties": {
+        "cluster": {
+          "type": "string"
+        },
+        "error": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "result": {
+          "default": null,
+          "description": "The `InspectResult` as KubeEye stored it (`type=json`)."
+        }
+      },
+      "required": [
+        "cluster"
+      ],
+      "type": "object"
+    },
+    "ObjectMeta": {
+      "properties": {
+        "annotations": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "type": "string"
+        },
+        "resourceVersion": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uid": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "PlanDto": {
+      "description": "An inspection task (KubeEye `InspectPlan`).",
+      "properties": {
+        "metadata": {
+          "$ref": "#/$defs/ObjectMeta"
+        },
+        "spec": {
+          "default": null
+        }
+      },
+      "required": [
+        "metadata"
+      ],
+      "type": "object"
+    },
+    "Scope": {
+      "enum": [
+        "platform",
+        "cluster"
+      ],
+      "type": "string"
+    },
+    "TaskDto": {
+      "description": "An inspection record (KubeEye `InspectTask`). Fields the server does not\nread are accepted and ignored.",
+      "properties": {
+        "metadata": {
+          "$ref": "#/$defs/ObjectMeta"
+        },
+        "spec": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "metadata"
+      ],
+      "type": "object"
+    },
+    "TaskSpec": {
+      "properties": {
+        "plan": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ruleNames": {
+          "default": null,
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TaskStatus": {
+      "properties": {
+        "completionTime": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "startTime": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Body of `POST /reports`.",
+  "properties": {
+    "lang": {
+      "description": "Report language, such as `zh` or `en`; `zh` by default.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "plan": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PlanDto"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Its inspection task (`GET .../plans/{plan}`), when there is one."
+    },
+    "results": {
+      "default": [],
+      "description": "The results of its clusters (`GET .../tasks/{task}/report?type=json`,\nthe `items`).",
+      "items": {
+        "$ref": "#/$defs/ClusterResultDto"
+      },
+      "type": "array"
+    },
+    "scope": {
+      "$ref": "#/$defs/Scope",
+      "default": "platform",
+      "description": "Whether this is a platform or a cluster inspection."
+    },
+    "task": {
+      "$ref": "#/$defs/TaskDto",
+      "description": "The record (`GET .../tasks/{task}`)."
+    },
+    "template": {
+      "description": "Template to render with; the platform default when unset.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tz": {
+      "description": "Time zone of times in the report, such as `+08:00`; UTC by default.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "task"
+  ],
+  "title": "ReportBody",
+  "type": "object"
+}

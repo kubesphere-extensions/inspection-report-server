@@ -1,15 +1,13 @@
 # Copy to ./config.yaml or /etc/inspection-report-server/config.yaml.
 # Every key can also be set as an environment variable, such as
-# APP_NEXUS__URL or APP_RENDER__TIMEOUT_SECONDS.
+# APP_SERVER__PORT or APP_RENDER__TIMEOUT_SECONDS.
 server:
   host: 0.0.0.0
   port: 8080
   # API path prefix; Nexus forwards the APIService path unchanged.
   base_path: /kapis/inspection-report.nexus.kubesphere.io/v1alpha1
-nexus:
-  # API server that serves kapis/inspection.nexus.kubesphere.io/v1alpha1.
-  url: http://ks-apiserver.kubesphere-system.svc
-  timeout_seconds: 30
+  # Largest request body; it carries the results of every cluster.
+  max_body_bytes: 33554432
 templates:
   # Watch ConfigMaps labeled inspection.nexus.kubesphere.io/report-template=true.
   watch: true
@@ -24,7 +22,5 @@ render:
   max_blocks: 2000
   max_rows: 5000
   max_logo_bytes: 524288
-cache:
-  capacity: 256
 fonts:
   dirs: [/usr/share/fonts]

@@ -42,7 +42,7 @@ impl ReportDocument {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Notice {
-    /// Stable identifier, such as `templateNotFound`.
+    /// Stable identifier, such as `renderTimeout`.
     pub code: String,
     pub message: String,
 }

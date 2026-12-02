@@ -3,7 +3,7 @@ use serde_json::json;
 use super::*;
 use crate::{
     context::{ContextInput, build},
-    nexus::{ClusterResultDto, ObjectMeta, Scope, ScopeParams, TaskDto, TaskSpec, TaskStatus},
+    record::{ClusterResultDto, ObjectMeta, Scope, TaskDto, TaskSpec, TaskStatus},
     template::parse,
 };
 
@@ -44,14 +44,10 @@ fn context(scope: Scope) -> DataContext {
             ..Default::default()
         },
     ];
-    let scope = ScopeParams {
-        scope,
-        ..Default::default()
-    };
     build(ContextInput {
         lang: "zh",
         timezone: "+08:00",
-        scope: &scope,
+        scope,
         task: &task,
         plan: None,
         results: &results,

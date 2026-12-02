@@ -1,7 +1,12 @@
 //! JSON Schemas of the contracts, checked into `schemas/`. Regenerate them
 //! with `UPDATE_SCHEMAS=1 cargo test schemas_are_current`.
 
-use crate::{context::DataContext, document::ReportDocument, template::ReportTemplate};
+use crate::{
+    context::DataContext,
+    document::ReportDocument,
+    server::{ContextBody, ExportBody, PreviewBody, ReportBody},
+    template::ReportTemplate,
+};
 
 pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
     vec![
@@ -16,6 +21,22 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
         (
             "data-context.schema.json",
             serde_json::to_value(schemars::schema_for!(DataContext)).expect("schema serializes"),
+        ),
+        (
+            "report-request.schema.json",
+            serde_json::to_value(schemars::schema_for!(ReportBody)).expect("schema serializes"),
+        ),
+        (
+            "export-request.schema.json",
+            serde_json::to_value(schemars::schema_for!(ExportBody)).expect("schema serializes"),
+        ),
+        (
+            "context-request.schema.json",
+            serde_json::to_value(schemars::schema_for!(ContextBody)).expect("schema serializes"),
+        ),
+        (
+            "preview-request.schema.json",
+            serde_json::to_value(schemars::schema_for!(PreviewBody)).expect("schema serializes"),
         ),
     ]
 }
