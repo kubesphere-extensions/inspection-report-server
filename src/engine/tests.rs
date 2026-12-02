@@ -830,6 +830,24 @@ fn bounds_the_pixels_an_svg_logo_takes_to_export() {
     assert!(error.contains("pixels"), "{error}");
 }
 
+#[test]
+fn counts_filters_in_masks_however_deep_they_nest() {
+    // A 10 unit filtered region shows as 36pt and rasterizes to 144² pixels.
+    // Within it, the third mask of a chain holds a 100 unit region, which
+    // resvg would draw at 1440² pixels but bounds to 25 times the canvas.
+    let svg = svg_logo(&format!(
+        r#"<filter id="o" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><feFlood flood-color="blue"/></filter><mask id="m3">{}</mask><mask id="m2" mask="url(#m3)"><rect width="10" height="10" fill="white"/></mask><mask id="m1" mask="url(#m2)"><rect width="10" height="10" fill="white"/></mask><g filter="url(#o)"><g mask="url(#m1)"><rect width="10" height="10"/></g></g>"#,
+        filtered_region(100)
+    ));
+    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+    let shown = crate::pdf::LOGO_HEIGHT / 10.0;
+    let canvas = 144.0 * 144.0;
+    assert_eq!(
+        filter_pixels(tree.root(), usvg::Transform::from_scale(shown, shown)),
+        canvas + RESVG_LAYER_AREA * canvas
+    );
+}
+
 /// The width and height of each image a PDF holds, as its dictionaries
 /// state them.
 fn pdf_image_sizes(pdf: &[u8]) -> Vec<(u64, u64)> {

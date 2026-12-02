@@ -567,6 +567,10 @@ fn mask_filter_pixels(mask: &usvg::Mask) -> f64 {
 /// and of the filters resvg rasterizes within it.
 fn rasterized_filter_pixels(group: &usvg::Group, ts: usvg::Transform) -> f64 {
     let bbox = group.layer_bounding_box();
+    // krilla takes the bounding box through the stream's transform and then
+    // through the group's, keeping the axis-aligned box each time, rather
+    // than through the two composed. Doing the same keeps the estimate equal
+    // to what it rasterizes, also under rotation and skew.
     let (Some(region), Some(shown)) = (
         bbox.transform(group.transform()),
         bbox.transform(ts)
@@ -580,43 +584,8 @@ fn rasterized_filter_pixels(group: &usvg::Group, ts: usvg::Transform) -> f64 {
         .min(FILTER_RASTER_SIDE / region.height());
     let canvas =
         f64::from((region.width() * scale).round()) * f64::from((region.height() * scale).round());
-    let mut pixels = canvas;
     let ts = usvg::Transform::from_scale(scale, scale).pre_concat(group.transform());
-    group_subroots(group, &mut |root| {
-        pixels += nested_filter_pixels(root, ts, canvas)
-    });
-    for node in group.children() {
-        match node {
-            usvg::Node::Group(child) => pixels += nested_filter_pixels(child, ts, canvas),
-            // Patterns, nested SVG and the shapes of text.
-            _ => node.subroots(|root| pixels += nested_filter_pixels(root, ts, canvas)),
-        }
-    }
-    pixels
-}
-
-/// The clip paths, masks and filter images of a group, as
-/// `usvg::Node::subroots` gives them for a group node.
-fn group_subroots(group: &usvg::Group, f: &mut dyn FnMut(&usvg::Group)) {
-    if let Some(clip_path) = group.clip_path() {
-        f(clip_path.root());
-        if let Some(clip_path) = clip_path.clip_path() {
-            f(clip_path.root());
-        }
-    }
-    if let Some(mask) = group.mask() {
-        f(mask.root());
-        if let Some(mask) = mask.mask() {
-            f(mask.root());
-        }
-    }
-    for filter in group.filters() {
-        for primitive in filter.primitives() {
-            if let usvg::filter::Kind::Image(image) = primitive.kind() {
-                f(image.root());
-            }
-        }
-    }
+    canvas + held_filter_pixels(group, ts, canvas)
 }
 
 /// Pixels resvg rasterizes for the filters of a group and of all it holds,
@@ -631,9 +600,27 @@ fn nested_filter_pixels(group: &usvg::Group, ts: usvg::Transform, canvas: f64) -
         pixels +=
             (f64::from(region.width()) * f64::from(region.height())).min(RESVG_LAYER_AREA * canvas);
     }
-    group_subroots(group, &mut |root| {
-        pixels += nested_filter_pixels(root, ts, canvas)
-    });
+    pixels + held_filter_pixels(group, ts, canvas)
+}
+
+/// Pixels resvg rasterizes for the filters a group holds, drawn with `ts`
+/// including the group's own transform: in its masks, however deep they
+/// nest, in the images of its filters and in its children. resvg draws clip
+/// paths as bare shapes, so their filters cost nothing.
+fn held_filter_pixels(group: &usvg::Group, ts: usvg::Transform, canvas: f64) -> f64 {
+    let mut pixels = 0.0;
+    let mut mask = group.mask();
+    while let Some(current) = mask {
+        pixels += nested_filter_pixels(current.root(), ts, canvas);
+        mask = current.mask();
+    }
+    for filter in group.filters() {
+        for primitive in filter.primitives() {
+            if let usvg::filter::Kind::Image(image) = primitive.kind() {
+                pixels += nested_filter_pixels(image.root(), ts, canvas);
+            }
+        }
+    }
     for node in group.children() {
         match node {
             usvg::Node::Group(child) => pixels += nested_filter_pixels(child, ts, canvas),
