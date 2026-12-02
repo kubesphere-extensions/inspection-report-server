@@ -217,7 +217,8 @@ const PREAMBLE: &str = r##"#let line-stroke = 1pt + rgb("#cccccc60")
   v(1em)
 }
 
-#let alert(body) = box(baseline: 15%, inset: 2pt, fill: rgb("#f5a623"), radius: 2pt, body)
+// Vertical padding is an outset so the badge does not grow the line box.
+#let alert(body) = box(inset: (x: 3pt), outset: (y: 2pt), fill: rgb("#f5a623"), radius: 2pt, body)
 
 #let summary-line(parts) = block(inset: (left: 2em), below: 0.6em, parts.join())
 
