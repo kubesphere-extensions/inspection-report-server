@@ -2,7 +2,7 @@
 
 > 本仓库的整体设计。Nexus Console 侧的契约与分期见其[巡检服务规格](https://github.com/kubesphere/kubesphere-nexus-console/blob/main/docs/specs/inspection-service.md)与[实施计划](https://github.com/kubesphere/kubesphere-nexus-console/blob/main/docs/plans/inspection-service.md)。
 
-状态：设计已确认，未实现。
+状态：第一期的报告服务已实现（求值引擎、数据规范化、两个内置模板、JSON Schema、PDF、ConfigMap watch、缓存与限制、只读与预览接口），尚未接入 Nexus 后端，内置模板尚未用真实巡检记录核对。模板的写法见[报告模板编写指南](./templates.md)。
 
 ## 背景
 
@@ -80,42 +80,13 @@ Nexus Console ──(BFF → apiserver，现有链路)──▶ Nexus 转发（�
 
 ### 格式
 
-YAML 描述结构，字段中的 `{{ }}` 为 [MiniJinja](https://github.com/mitsuhiko/minijinja) 表达式。字段值恰好是单个 `{{ expr }}` 时保留表达式结果的原生类型（列表、布尔、数值），否则按字符串插值。
+YAML 描述结构，表达式使用 [MiniJinja](https://github.com/mitsuhiko/minijinja)。文本字段（标题、列名、单元格等）按 MiniJinja 模板渲染；表达式字段（`when`、`forEach`、`rows`、`alert`、`vars`、写成字符串的 `level`）是一个表达式，带不带 `{{ }}` 均可，保留结果的类型。字段的完整定义见 `schemas/report-template.schema.json`，写法见[报告模板编写指南](./templates.md)，示例见 `examples/template-configmap.yaml`。
 
-示意（字段名以实现的 JSON Schema 为准）：
+为了让内置 `customized` 不依赖专用代码，模板语言在积木之外提供了三项通用能力：
 
-```yaml
-schemaVersion: 1
-displayName: { zh: 集群健康报告, en: Cluster Health Report }
-defaultLanguage: zh
-messages:
-  zh: { title: 集群健康报告, load: 节点 15 分钟负载, node: 节点, value: 负载 }
-  en: { title: Cluster Health Report, load: Node 15-minute load, node: Node, value: Load }
-title: "{{ t('title') }}"
-pdf:
-  paper: a4
-  primaryColor: '#3385ff'
-  organization: "{{ t('org') }}"
-  logo: 'data:image/png;base64,...'
-  cover: true
-  toc: true
-blocks:
-  - kind: section
-    forEach: cluster in clusters
-    when: '{{ not cluster.error }}'
-    blocks:
-      - kind: table
-        title: "{{ t('load') }} · {{ cluster.name }}"
-        rows: "{{ cluster.prometheus.node_load_15.samples | sort(attribute='value', reverse=true) }}"
-        limit: 10
-        columns:
-          - { title: "{{ t('node') }}", value: '{{ row.labels.node }}' }
-          - {
-              title: "{{ t('value') }}",
-              value: '{{ row.value | round(2) }}',
-              alert: '{{ row.value > 10 }}',
-            }
-```
+- `vars`：在顶层、`section`、表格行和摘要行的作用域中定义具名中间值。
+- 表格的 `forEach`：把各项的行合并成一张表，例如跨集群汇总。
+- `level` 可写成表达式，例如按巡检变体决定标题层级。
 
 ### 积木
 
@@ -127,7 +98,7 @@ blocks:
 | `lines`        | 摘要文本行，部分片段可标为异常                    |
 | `descriptions` | 键值摘要，如集群总数、异常数                      |
 
-- 每个积木支持 `when` 与 `pdfOnly`。
+- 每个积木支持 `when` 与 `pdfOnly`；`section`、`table`、摘要行支持 `forEach` 与 `vars`。
 - 单元格样式只有异常标红（`alert`）。
 - 原 `rules` 积木由 `table` 表达。
 - 封面、页眉页脚、目录不是积木，由 `pdf` 参数控制。
@@ -140,40 +111,48 @@ blocks:
 
 ### PDF 版式
 
-版式固定，模板只提供参数：纸张、主色、字体（镜像已有字体）、logo（data URI，大小有上限）、单位名称、页眉页脚文字、是否生成封面与目录。报告内容以 Typst 字符串字面量写入，不作为 Typst 标记解析。
+版式固定，模板只提供参数：纸张（保存时按 Typst 的纸张名校验）、主色、字体（`pdf.font`，镜像已有字体，排在内置字体之前，缺字时由内置字体补足）、logo（data URI，大小有上限）、单位名称、页眉页脚文字、是否生成封面与目录。报告内容以 Typst 字符串字面量写入，不作为 Typst 标记解析。
 
 ## 数据上下文
 
 ```yaml
+schemaVersion: 1
 lang: zh
+timezone: "+08:00" # 请求的时区，datetime 过滤器使用
 scope: platform | cluster
-task: { name, plan, startTime, endTime, phase, strategy }
+task: { name, plan, phase, startTime, endTime }
 plan: { name, ruleGroups: [...] }
 clusters:
   - name: host
-    provider: ''
-    error: '' # 该集群结果读取失败时的说明
+    provider: null
+    error: null # 该集群结果读取失败时的说明，其余字段为空
+    ruleTotal: { promQL: 25, component: 2 } # KubeEye inspectRuleTotal
     prometheus: # 按规则名索引
       node_load_15:
-        rule: '...'
+        rule: "..."
         level: warning
-        samples: [{ labels: { node: n1 }, value: 0.53, timestamp: 1700000000 }]
-    opa: ... # 其余结果类型保留 KubeEye 原始字段
+        assert: true
+        rawDataEnabled: false
+        samples:
+          [{ labels: { node: n1 }, value: 0.53, rawValue: "0.53", metricName, timestamp, raw }]
+    opa: ... # 其余结果类型保留 KubeEye 原始字段，没有该类型结果时为 null
     nodeInfo: [...]
     fileChange: [...]
+    fileFilter: [...]
     sysctl: [...]
     systemd: [...]
-    fileFilter: [...]
     command: [...]
     component: [...]
     serviceConnect: [...]
+    status: { ... } # KubeEye InspectResult.status
 findings: # 所有集群、所有结果类型拉平后的统一问题列表
-  - { cluster, type, name, level, assert, message, node, namespace, resource }
+  - { cluster, type, name, level, message, node, namespace, resource, details }
 ```
 
-- Prometheus 结果在 KubeEye 中是 `{"label"="v", "value"="…"}` 形式的字符串（[`pkg/inspect/prometheus_inspect.go`](https://github.com/kubesphere/kubeeye/blob/8d8e84dfa1378cafbc71fd3f439f979fad8425dd/pkg/inspect/prometheus_inspect.go) 的 `toString`），由报告服务解析为结构化样本。无法解析的值记为 `null` 并保留原文。
-- `findings` 服务于 `generic` 这类问题清单模板；`prometheus` 的按名索引服务于 `customized` 这类看板。
-- 内置 filter：`bytes`、`percent`、`round`、`avg`、`datetime`、`duration`，以及 MiniJinja 自带的 `sum`、`max`、`min`、`map`、`selectattr`、`groupby` 等。
+- Prometheus 结果在 KubeEye 中是 `{"label"="v", "value"="…"}` 形式的字符串（[`pkg/inspect/prometheus_inspect.go`](https://github.com/kubesphere/kubeeye/blob/8d8e84dfa1378cafbc71fd3f439f979fad8425dd/pkg/inspect/prometheus_inspect.go) 的 `toString`），由报告服务按 Go 的引号规则解析为结构化样本。无法解析的值记为 `null` 并保留原文。KubeEye 把每个返回的样本都记为 `assert: true`。
+- `findings` 的 `type` 使用 KubeEye 的规则类型（`opa`、`promQL`、`filechange`、`filefilter`、`sysctl`、`systemd`、`customcommand`、`nodeinfo`、`serviceconnect`、`component`），与 `ruleTotal` 的键一致；各类型特有的字段放在 `details`。
+- 读取 Prometheus 结果的通用函数：`samples`、`metric`、`top`、`top_across`、`rules`、`has_metric`、`sample_count`、`ratio`、`product`。
+- 格式化过滤器：`percent`、`fixed`、`quantity`（与控制台原 TypeScript 实现的单位和舍入一致，包括 `toFixed` 的进位方式）、`bytes`、`dash`、`num`、`avg`、`datetime`、`duration`，以及 MiniJinja 自带的过滤器。
 - 数据上下文以 JSON Schema 定义并带版本号。
 
 ## ReportDocument
@@ -190,13 +169,16 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 ## 出错与限制
 
-- 运行时错误只影响出错的积木，替换为 `error` 积木。读取不存在的字段视为空值。导出时提示报告中有出错的积木。
-- 每次渲染限制 MiniJinja 执行预算（fuel）、超时 5 秒、积木数与表格行数上限；单个模板（含 logo）不超过 1 MiB。超限的积木按运行时错误处理。
+- 运行时错误只影响出错的积木，替换为 `error` 积木。重复的分组逐项求值，某一项出错（如某个集群的数据使标题求值失败）只替换该项，位置带上迭代序号。读取不存在的字段视为空值。导出时提示报告中有出错的积木。
+- 每次渲染限制超时 5 秒、积木数与表格行数上限，每个表达式另有 MiniJinja 执行预算（fuel）；单个模板（含 logo）不超过 1 MiB。超限的积木按运行时错误处理。
+- 每个积木只在生成时计数一次，错误积木同样计数，分组展开时逐项计数，达到上限即停止展开。每个文本与表达式求值前都检查截止时间，超时后其余内容省略，并在 `notices` 中以 `renderTimeout` 提示。表格达到 `limit` 后不再读取其余的行。`product` 等生成列表的函数同样受行数上限约束。
+- 模板保存前按声明的格式解码 logo：PNG 与 JPEG 宽高不超过 4096 像素。SVG 按 Typst 导出时的选项解析，不读取引用的文件，拒绝解压后大小没有上限的压缩 SVG（包括内嵌的）。SVG 以矢量嵌入 PDF，但 svg2pdf 会解码内嵌的位图，并把带滤镜的分组按其在父级坐标中的范围放大 1.5 倍栅格化，与外层缩放无关；因此内嵌位图按 PNG、JPEG 的规则解码，与滤镜的栅格化像素合计不超过 4096 × 4096。校验时不加载字体，滤镜范围只由文字决定的分组会被低估。校验使用一次性的解码器，不使用 Typst 进程级的解码缓存，避免预览不断累积图片。纸张名按 Typst 的规则不区分大小写，输出时转为小写。过滤器参数不合法（如未知的时间格式、超出 0–100 的小数位数）按运行时错误处理。
 
 ## 缓存
 
-- 对已结束的记录，在内存中按（记录、模板名与 resourceVersion、语言、`schemaVersion`）做 LRU 缓存。模板修改后缓存键变化，不影响「立即生效」。
-- 未结束的记录不缓存。不做持久化缓存。
+- 对已结束的记录，在内存中按（巡检变体参数、记录名与 uid、模板名与已加载版本、巡检任务的 `resourceVersion`、语言、时区）做 LRU 缓存。模板或巡检任务修改后缓存键变化，不影响「立即生效」。
+- 每次请求仍先以调用者身份读取记录和巡检任务，缓存不绕过授权；模板回退的提示按巡检任务实时附加，不进入缓存。
+- 未结束的记录、含读取失败集群的报告、渲染超时的报告不缓存，下次请求重新读取和渲染。不做持久化缓存。
 
 ## 接口
 
@@ -213,12 +195,15 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 | `POST/PUT/DELETE /api/v1/templates[/{name}]`    | 校验后以调用者身份写入 ConfigMap                           | 第二期 |
 | `PUT /api/v1/default-template`                  | 设置平台默认模板                                           | 第二期 |
 
-失败时返回带 `message` 的 JSON。巡检组件不可用时透传 503。
+- 报告类请求另接受 `tz`（如 `+08:00`，默认 UTC），用于报告中的时间。
+- 导出以 `name` 作为 PDF 的文件名与报告标题，与控制台原导出一致；模板的 `title` 只是默认名称。未结束的记录在读取结果前返回 409；没有任何集群的结果可读时（包括平台巡检的 global 集群失败）同样返回 409。部分集群失败时照常导出，由控制台据 `failedClusters` 先行确认。
+- 导出的 PDF 含出错积木时，响应带 `x-report-has-errors: true`。
+- 失败时返回带 `message` 的 JSON，包括无法解析的查询参数与请求体；模板不合法时另带 `issues`（位置与原因）。Nexus 巡检 API 的状态码（如 403、404、503）原样透传。
 
 ## 模板选择
 
 - 巡检任务以注解 `inspection.nexus.kubesphere.io/report-template` 记录所选模板，不修改 KubeEye CRD。
-- 注解为空或模板不存在时使用平台默认模板，`ReportDocument.notices` 给出提示。
+- 注解为空时使用平台默认模板，不提示。注解指向的模板不存在或无法加载时也使用平台默认模板，并在 `ReportDocument.notices` 中提示。
 - 所有模板对平台巡检与集群巡检、对所有租户可见。模板可按数据上下文的 `scope` 调整内容。
 
 ## 依赖方
@@ -253,11 +238,15 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 ## 验证
 
-- 从真实集群采集若干份 cmft 规则的 `type=json` 原始结果作为夹具。
-- 预期值：KubeEye `customized` 视图经控制台现有组装逻辑得到的报告文档。实际值：报告服务以内置模板对同一原始结果求值。逐块对比，删除控制台前端实现前必须通过。
-- 已知差异逐条登记，如节点就绪状态改为 PromQL 规则后的变化。
-- `generic` 同样以现有实现的输出为预期值。
-- 模板引擎覆盖：表达式原生类型、`when`/`forEach`、多语言回退、积木级错误、资源上限、加载失败回退。
+- 现状：`tests/builtin_templates.rs` 以手工构造的 cmft 风格记录为夹具，逐格对比内置 `customized` 与控制台 TypeScript 实现在同一数据上的输出（单位、舍入、etcd 无数据时的回退、最高使用率的取舍），`generic` 对比概览与各类型区块。`tests/api.rs` 以伪造的巡检数据源覆盖接口、鉴权透传、模板选择与回退、缓存、PDF 导出与预览。
+- 待完成：从真实集群采集若干份 cmft 规则的 `type=json` 原始结果替换手工夹具，预期值取 KubeEye `customized` 视图经控制台现有组装逻辑得到的报告文档。删除控制台前端实现前必须通过。
+- 模板引擎覆盖：表达式原生类型、`when`/`forEach`/`vars`、多语言回退、积木级错误、资源上限、加载失败回退。
+
+## 内置模板与原实现的差异
+
+- 节点就绪状态：原实现读取报告时现查集群节点；现由 cmft 规则组中名为 `nodes_total`、`nodes_ready`、`nodes_unschedulable`、`nodes_not_ready` 的 PromQL 规则提供（参考查询见 `src/template/builtin/customized.yaml` 开头）。规则组补充这些规则前，该表显示 `-`。
+- Prometheus 规则：原实现为每条规则排一个三行的规则表；现合并为一张「规则名称 / 规则 / 结果」表，多个结果在单元格内换行。
+- `generic`：KubeEye 的 HTML 报告不含系统组件区块，现增加该区块，列出检查失败的组件；文件变更区块按列名顺序输出名称与路径（KubeEye 原实现两列内容颠倒）；区块顺序固定为 opa、promQL、filechange、filefilter、sysctl、systemd、customcommand、nodeinfo、serviceconnect、component。自定义命令区块的列（name、nodeName、command、value）尚未与 KubeEye 核对。
 
 ## 决策记录
 
@@ -279,3 +268,5 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 - `type=json` 透传接口的最终路径与形状。
 - 巡检任务注解能否原样保存与透传。
 - 全局管理员写 ConfigMap 的权限（第二期）。
+- Nexus 对 `POST /api/v1/previews` 的授权。预览接受请求体中的完整模板，报告服务只以调用者身份读取记录，不检查模板管理权限；转发时应只允许可管理模板的用户（平台管理员）访问。
+- 缓存假定能读取记录的调用者也能读取它全部集群的结果。若 Nexus 对逐集群结果另行授权，缓存键需加入调用者身份，或改为每次读取结果。

@@ -2,6 +2,53 @@
 
 KubeSphere Nexus 巡检服务的报告服务：按可配置的报告模板，把 KubeEye 巡检结果生成为巡检报告（页面使用的 `ReportDocument` 与 PDF）。修改报告内容只需更新模板配置，不改代码、不重新部署。
 
-状态：设计已确认，未实现。设计见 [docs/design.md](docs/design.md)。
-
 本服务取代 KubeEye 扩展组件中的 `kube-eye-export-server` 在 Nexus 中的用途；旧服务冻结，KSE 中的 KubeEye 扩展继续使用旧镜像。
+
+- 设计：[docs/design.md](docs/design.md)
+- 编写模板：[docs/templates.md](docs/templates.md)
+- 契约：[schemas/](schemas/)（`ReportDocument`、报告模板、数据上下文的 JSON Schema）
+
+状态：第一期已实现，尚未接入 Nexus 后端，见设计文档的[验证](docs/design.md#验证)与[待确认](docs/design.md#待确认)。
+
+## 开发
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all
+```
+
+契约类型变化后重新生成 JSON Schema：
+
+```bash
+UPDATE_SCHEMAS=1 cargo test schemas_are_current
+```
+
+本地运行时不连接 Kubernetes，从目录读取自定义模板：
+
+```bash
+cp examples/config.yaml config.yaml
+APP_TEMPLATES__DIR=./examples/templates APP_NEXUS__URL=http://localhost:9090 cargo run
+```
+
+配置项见 [examples/config.yaml](examples/config.yaml)，每项都可用 `APP_` 前缀的环境变量覆盖（`__` 表示层级）。
+
+## 接口
+
+所有 `/api/v1` 请求必须带 `Authorization`，报告服务以调用者身份访问 Nexus 巡检 API，自身不做授权。报告类请求接受 `scope=platform|cluster`（集群巡检另需 `tenant`、`region`）、`lang`、`tz` 与可选的 `template`。
+
+| 接口                                      | 用途                                                            |
+| ----------------------------------------- | --------------------------------------------------------------- |
+| `GET /api/v1/tasks/{task}/report`         | 报告文档 `ReportDocument`                                       |
+| `POST /api/v1/tasks/{task}/report/export` | 请求体 `{ name, lang?, template? }`，返回以 `name` 为标题的 PDF |
+| `GET /api/v1/tasks/{task}/context`        | 记录的数据上下文                                                |
+| `GET /api/v1/templates`                   | 模板列表与状态                                                  |
+| `GET /api/v1/templates/{name}`            | 模板内容                                                        |
+| `POST /api/v1/previews`                   | 请求体 `{ template, task, lang? }`，用未保存的模板试算          |
+| `GET /healthz`、`GET /readyz`             | 存活与就绪（模板加载完成后就绪）                                |
+
+## 部署要点
+
+- 服务只以 ClusterIP 暴露，经 Nexus 转发访问；`Authorization` 只检查存在性，由上游认证。
+- 服务账号需要在模板所在命名空间 `get`、`list`、`watch` ConfigMap。
+- 镜像安装 `fonts-noto-cjk` 以渲染中文 PDF，见 [Dockerfile](Dockerfile)。

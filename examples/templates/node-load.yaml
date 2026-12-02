@@ -1,0 +1,23 @@
+schemaVersion: 1
+displayName: { zh: 节点负载报告, en: Node load report }
+defaultLanguage: zh
+messages:
+  zh: { title: 节点负载报告, load: "{cluster} 集群 15 分钟负载", node: 节点, value: 负载 }
+  en: { title: Node Load Report, load: "{cluster} 15-minute load", node: Node, value: Load }
+title: "{{ t('title') }}"
+subtitles:
+  - "{{ task.startTime | datetime('%Y-%m-%d') }}"
+pdf: { cover: true, toc: true, organization: KubeSphere }
+blocks:
+  - kind: section
+    forEach: cluster in clusters
+    when: "not cluster.error"
+    cluster: "{{ cluster.name }}"
+    blocks:
+      - kind: table
+        title: "{{ t('load', cluster=cluster.name) }}"
+        rows: "samples(cluster, 'node_load_15') | sort(attribute='value', reverse=true)"
+        limit: 10
+        columns:
+          - { title: "{{ t('node') }}", value: "{{ row.labels.node }}" }
+          - { title: "{{ t('value') }}", value: "{{ row.value | fixed }}", alert: "row.value > 10" }
