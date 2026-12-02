@@ -125,7 +125,7 @@ Prometheus 样本：`labels`、`value`（数值，无法解析时为空）、`ra
 
 ## PDF
 
-`pdf` 的字段：`paper`（Typst 纸张名，默认 `a4`）、`primaryColor`（`#rrggbb`，用于标题）、`organization`、`header`、`footer`（文本字段）、`logo`（base64 的 PNG、JPEG 或 SVG data URI，默认上限 512 KiB）、`cover`（封面）、`toc`（目录）、`font`（字体族名，如 `Noto Sans CJK SC`）。`paper` 必须是 Typst 支持的纸张名（不区分大小写），`logo` 必须能按声明的格式解码且宽高不超过 4096 像素，否则模板无法保存。`font` 只能使用镜像中已有的字体，排在内置字体之前，缺字时由内置字体补足。
+`pdf` 的字段：`paper`（Typst 纸张名，默认 `a4`）、`primaryColor`（`#rrggbb`，用于标题）、`organization`、`header`、`footer`（文本字段）、`logo`（base64 的 PNG、JPEG 或 SVG data URI，默认上限 512 KiB）、`cover`（封面）、`toc`（目录）、`font`（字体族名，如 `Noto Sans CJK SC`）。`paper` 必须是 Typst 支持的纸张名（不区分大小写），`logo` 必须能按声明的格式解码，否则模板无法保存：PNG 与 JPEG 的宽高不超过 4096 像素；SVG 以矢量嵌入，不限尺寸，但必须是未压缩的文本，内嵌的图片也不能是压缩的 SVG，引用的外部文件不会读取。`font` 只能使用镜像中已有的字体，排在内置字体之前，缺字时由内置字体补足。
 
 ## 限制
 

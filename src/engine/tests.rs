@@ -550,6 +550,34 @@ blocks:
 }
 
 #[test]
+fn stops_at_a_deadline_passed_in_vars() {
+    let engine = Engine::new(Limits {
+        timeout: std::time::Duration::from_millis(50),
+        ..Limits::default()
+    });
+    // The deadline passes while `a` is read, so `b` finds it first.
+    let document = render(
+        &engine,
+        r#"
+schemaVersion: 1
+defaultLanguage: en
+title: R
+blocks:
+  - kind: section
+    forEach: i in range(5000)
+    vars: { a: "range(1, 50000) | reject | list", b: "1" }
+    blocks: []
+  - { kind: heading, text: after }
+"#,
+        &context(Scope::Platform),
+    );
+    let errors = errors(&document.blocks);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("took too long"), "{errors:?}");
+    assert!(document.timed_out());
+}
+
+#[test]
 fn writes_paper_names_as_typst_reads_them() {
     let engine = Engine::new(Limits::default());
     let document = render(
@@ -597,6 +625,52 @@ fn checks_that_the_logo_is_an_image() {
     const WIDE: &str = "iVBORw0KGgoAAAANSUhEUgAAE4gAAAABCAAAAAAXehtUAAAAHElEQVR42u3BMQEAAADCoPVPbQo/oAAAAACAuwETiQABoJhm3QAAAABJRU5ErkJggg==";
     let wide = issues(format!("data:image/png;base64,{WIDE}"));
     assert_eq!(wide[0].path, "pdf.logo", "{wide:?}");
+
+    // Compressed SVG inflates without a bound: refused alone and embedded.
+    // This one holds a valid 1 by 1 SVG.
+    const GZIP: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xb3, 0x29, 0x2e, 0x4b, 0x57,
+        0xa8, 0xc8, 0xcd, 0xc9, 0x2b, 0xb6, 0x55, 0xca, 0x28, 0x29, 0x29, 0xb0, 0xd2, 0xd7, 0x2f,
+        0x2f, 0x2f, 0xd7, 0x2b, 0x37, 0xd6, 0xcb, 0x2f, 0x4a, 0xd7, 0x37, 0x32, 0x30, 0x30, 0xd0,
+        0x07, 0xaa, 0x50, 0x52, 0x28, 0xcf, 0x4c, 0x29, 0xc9, 0xb0, 0x55, 0x32, 0x54, 0x52, 0xc8,
+        0x48, 0xcd, 0x4c, 0xcf, 0x28, 0x01, 0x31, 0xf5, 0xed, 0x00, 0x5a, 0x16, 0xef, 0xdc, 0x3e,
+        0x00, 0x00, 0x00,
+    ];
+    let svgz = issues(format!("data:image/svg+xml;base64,{}", encode(GZIP)));
+    assert_eq!(svgz[0].path, "pdf.logo", "{svgz:?}");
+    let embedded = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1" height="1"><image width="1" height="1" xlink:href="data:image/svg+xml;base64,{}"/></svg>"#,
+        encode(GZIP)
+    );
+    let embedded = issues(format!(
+        "data:image/svg+xml;base64,{}",
+        encode(embedded.as_bytes())
+    ));
+    assert_eq!(embedded[0].path, "pdf.logo", "{embedded:?}");
+}
+
+#[test]
+fn does_not_read_the_files_an_svg_names() {
+    use base64::Engine as _;
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let path = std::env::temp_dir().join(format!("logo-{}.png", std::process::id()));
+    std::fs::write(
+        &path,
+        base64::engine::general_purpose::STANDARD
+            .decode(PNG)
+            .unwrap(),
+    )
+    .unwrap();
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1" height="1"><image width="1" height="1" xlink:href="{}"/></svg>"#,
+        path.display()
+    );
+    // usvg's own options would read the file in.
+    let read = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+    let checked = parse_svg(svg.as_bytes());
+    std::fs::remove_file(&path).unwrap();
+    assert!(read.root().has_children());
+    assert!(!checked.unwrap().root().has_children());
 }
 
 #[test]

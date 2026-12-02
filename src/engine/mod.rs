@@ -10,6 +10,7 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     io::Cursor,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -399,9 +400,7 @@ pub const MAX_LOGO_SIDE: u32 = 4096;
 /// whole process, and previews would pile up their logos there.
 fn check_image(extension: &str, bytes: Vec<u8>) -> Result<(), String> {
     let decoded = match extension {
-        "svg" => usvg::Tree::from_data(&bytes, &usvg::Options::default())
-            .map(drop)
-            .map_err(|error| error.to_string()),
+        "svg" => parse_svg(&bytes).map(drop),
         _ => {
             let format = if extension == "png" {
                 image::ImageFormat::Png
@@ -418,6 +417,35 @@ fn check_image(extension: &str, bytes: Vec<u8>) -> Result<(), String> {
         }
     };
     decoded.map_err(|error| format!("the logo is not a readable {extension} image: {error}"))
+}
+
+/// Parses an SVG logo the way Typst exports it, never reading the files it
+/// names. Compressed SVG inflates without a bound, so it is refused, also
+/// in the images an SVG embeds, and Typst never sees it on export.
+fn parse_svg(bytes: &[u8]) -> Result<usvg::Tree, String> {
+    const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "it is not SVG text; compressed SVG is not accepted".to_owned())?;
+    let compressed = AtomicBool::new(false);
+    let options = usvg::Options {
+        resources_dir: None,
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|mime, data, options| {
+                if data.starts_with(&GZIP_MAGIC) {
+                    compressed.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                (usvg::ImageHrefResolver::default_data_resolver())(mime, data, options)
+            }),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_str(text, &options).map_err(|error| error.to_string())?;
+    if compressed.load(Ordering::Relaxed) {
+        return Err("it embeds a compressed SVG, which is not accepted".to_owned());
+    }
+    Ok(tree)
 }
 
 /// Collects the problems of a template found without data.
@@ -626,10 +654,11 @@ impl Walker<'_> {
         Ok(())
     }
 
-    /// Puts an error block in place of a block that failed. A timeout stops
-    /// the report; other error blocks count toward the limit.
+    /// Puts an error block in place of a block that failed. Past the
+    /// deadline it stops the report, whatever context the message carries;
+    /// other error blocks count toward the limit.
     fn fail(&mut self, out: &mut Vec<ReportBlock>, message: String, path: String) {
-        let timeout = message == TIMEOUT_MESSAGE;
+        let timeout = self.timed_out.get();
         if timeout {
             self.stopped = true;
         }
