@@ -87,8 +87,26 @@ fn load_fonts(dir: &Path, fonts: &mut Vec<Font>) {
                     "ttf" | "otf" | "ttc" | "otc"
                 )
             });
-        if is_font && let Ok(data) = std::fs::read(&path) {
+        if is_font && let Some(data) = map_font(&path) {
             fonts.extend(Font::iter(Bytes::new(data)));
+        }
+    }
+}
+
+/// Maps a font file instead of reading it, so the pages of a large font
+/// collection such as Noto CJK stay reclaimable page cache shared with other
+/// processes, and only the pages Typst touches are loaded.
+fn map_font(path: &Path) -> Option<memmap2::Mmap> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: font directories are read-only for the server, such as the
+    // fonts of the image. Truncating a font file while it is mapped would
+    // crash the process; replacing it by rename or unlinking it is safe,
+    // since the mapping keeps the old file.
+    match unsafe { memmap2::Mmap::map(&file) } {
+        Ok(data) => Some(data),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "cannot map font file");
+            None
         }
     }
 }

@@ -52,3 +52,4 @@ APP_TEMPLATES__DIR=./examples/templates APP_NEXUS__URL=http://localhost:9090 car
 - 服务只以 ClusterIP 暴露，经 Nexus 转发访问；`Authorization` 只检查存在性，由上游认证。
 - 服务账号需要在模板所在命名空间 `get`、`list`、`watch` ConfigMap。
 - 镜像安装 `fonts-noto-cjk` 以渲染中文 PDF，见 [Dockerfile](Dockerfile)。
+- `fonts.dirs`（默认 `/usr/share/fonts`）下的字体以 mmap 方式加载，目录须只读：映射期间原地截断字体文件会导致进程崩溃，整体替换或删除文件不受影响。
