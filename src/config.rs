@@ -51,13 +51,26 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
-    /// `base_path` without a trailing slash; it must start with `/` and
-    /// contain at least one segment.
+    /// `base_path` without a trailing slash. It must start with `/` and
+    /// have at least one segment; every segment is non-empty and uses only
+    /// URL unreserved characters, so it is a literal path for the router
+    /// (no `{param}` or `{*wildcard}`) and one that Nexus can forward.
     pub fn base_path(&self) -> Result<&str> {
         let path = self.base_path.trim_end_matches('/');
-        if !path.starts_with('/') || path.is_empty() {
+        let valid = path.strip_prefix('/').is_some_and(|rest| {
+            rest.split('/').all(|segment| {
+                !segment.is_empty()
+                    && segment != "."
+                    && segment != ".."
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+            })
+        });
+        if !valid {
             return Err(Error::internal(format!(
-                "server.base_path must start with '/' and not be the root: {:?}",
+                "server.base_path must be an absolute path of non-empty segments \
+                 made of letters, digits, '-', '.', '_' or '~': {:?}",
                 self.base_path
             )));
         }
@@ -204,8 +217,24 @@ mod tests {
     }
 
     #[test]
-    fn base_path_rejects_root_and_relative_paths() {
-        for path in ["", "/", "//", "kapis/a/v1"] {
+    fn base_path_rejects_paths_the_router_or_nexus_cannot_take() {
+        for path in [
+            "",
+            "/",
+            "//",
+            "kapis/a/v1",
+            "//kapis/a",
+            "/kapis//a",
+            "/kapis/../a",
+            "/{*rest}",
+            "/a/{b",
+            "/a/{}",
+            "/a/{b}",
+            "/a?b",
+            "/a#b",
+            "/a b",
+            "/a\tb",
+        ] {
             assert!(server(path).base_path().is_err(), "{path:?}");
         }
     }
