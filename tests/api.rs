@@ -15,6 +15,7 @@ use futures::future::BoxFuture;
 use http_body_util::BodyExt;
 use inspection_report_server::{
     cache::ReportCache,
+    config::DEFAULT_BASE_PATH,
     engine::{Engine, Limits},
     error::{Error, Result},
     nexus::{
@@ -149,6 +150,11 @@ impl InspectionSource for Fake {
 
 const CUSTOM: &str = "schemaVersion: 1\ndefaultLanguage: zh\ntitle: \"Custom {{ task.name }}\"\nblocks:\n  - { kind: heading, text: \"{{ findings | length }} findings\" }\n";
 
+/// `path` under the API base path.
+fn api(path: &str) -> String {
+    format!("{DEFAULT_BASE_PATH}{path}")
+}
+
 fn app(fake: Fake) -> (Router, Arc<Fake>) {
     app_with(fake, Limits::default())
 }
@@ -171,7 +177,7 @@ fn app_with(fake: Fake, limits: Limits) -> (Router, Arc<Fake>) {
         cache: ReportCache::new(16),
         pdf: Arc::new(PdfRenderer::new(&[], 1 << 20)),
     };
-    (router(state), fake)
+    (router(state, DEFAULT_BASE_PATH), fake)
 }
 
 async fn call(
@@ -226,7 +232,7 @@ async fn renders_reports_with_the_selected_template() {
     let (status, body, _) = call(
         &app,
         "GET",
-        "/api/v1/tasks/plain/report?scope=platform&lang=zh",
+        &api("/tasks/plain/report?scope=platform&lang=zh"),
         AUTH,
         None,
     )
@@ -239,12 +245,12 @@ async fn renders_reports_with_the_selected_template() {
     );
     assert_eq!(document["schemaVersion"], 1);
 
-    let (_, body, _) = call(&app, "GET", "/api/v1/tasks/chosen/report", AUTH, None).await;
+    let (_, body, _) = call(&app, "GET", &api("/tasks/chosen/report"), AUTH, None).await;
     let document = json_of(&body);
     assert_eq!(document["title"], "Custom chosen");
     assert_eq!(document["blocks"][0]["text"], "1 findings");
 
-    let (_, body, _) = call(&app, "GET", "/api/v1/tasks/gone/report?lang=en", AUTH, None).await;
+    let (_, body, _) = call(&app, "GET", &api("/tasks/gone/report?lang=en"), AUTH, None).await;
     let document = json_of(&body);
     assert_eq!(document["template"]["name"], "generic");
     assert_eq!(document["notices"][0]["code"], "templateNotFound");
@@ -252,7 +258,7 @@ async fn renders_reports_with_the_selected_template() {
     let (status, body, _) = call(
         &app,
         "GET",
-        "/api/v1/tasks/plain/report?template=customized",
+        &api("/tasks/plain/report?template=customized"),
         AUTH,
         None,
     )
@@ -263,7 +269,7 @@ async fn renders_reports_with_the_selected_template() {
     let (status, _, _) = call(
         &app,
         "GET",
-        "/api/v1/tasks/plain/report?template=nope",
+        &api("/tasks/plain/report?template=nope"),
         AUTH,
         None,
     )
@@ -272,15 +278,26 @@ async fn renders_reports_with_the_selected_template() {
 }
 
 #[tokio::test]
+async fn serves_the_api_under_the_base_path() {
+    let (app, _) = app(Fake::default());
+    let (status, _, _) = call(&app, "GET", &api("/templates"), AUTH, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(&app, "GET", "/api/v1/templates", AUTH, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(&app, "GET", "/healthz", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn passes_on_authorization_and_errors() {
     let (app, _) = app(Fake::default().with_task("t", "p", "Succeeded"));
-    let (status, _, _) = call(&app, "GET", "/api/v1/tasks/t/report", None, None).await;
+    let (status, _, _) = call(&app, "GET", &api("/tasks/t/report"), None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let (status, body, _) = call(
         &app,
         "GET",
-        "/api/v1/tasks/t/report",
+        &api("/tasks/t/report"),
         Some("Bearer denied"),
         None,
     )
@@ -288,20 +305,20 @@ async fn passes_on_authorization_and_errors() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(json_of(&body)["message"], "forbidden by the inspection API");
 
-    let (status, _, _) = call(&app, "GET", "/api/v1/tasks/missing/report", AUTH, None).await;
+    let (status, _, _) = call(&app, "GET", &api("/tasks/missing/report"), AUTH, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, _, _) = call(
         &app,
         "GET",
-        "/api/v1/tasks/t/report?scope=cluster&tenant=a",
+        &api("/tasks/t/report?scope=cluster&tenant=a"),
         AUTH,
         None,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    let (status, _, _) = call(&app, "GET", "/api/v1/tasks/t/report?tz=Mars", AUTH, None).await;
+    let (status, _, _) = call(&app, "GET", &api("/tasks/t/report?tz=Mars"), AUTH, None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
@@ -312,13 +329,13 @@ async fn caches_finished_records_only() {
         .with_task("busy", "p", "Running");
     let (app, fake) = app(fake);
     for _ in 0..2 {
-        call(&app, "GET", "/api/v1/tasks/done/report", AUTH, None).await;
-        call(&app, "GET", "/api/v1/tasks/busy/report", AUTH, None).await;
+        call(&app, "GET", &api("/tasks/done/report"), AUTH, None).await;
+        call(&app, "GET", &api("/tasks/busy/report"), AUTH, None).await;
     }
     // One read for the finished record, two for the running one.
     assert_eq!(fake.result_reads.load(Ordering::SeqCst), 3);
     // Another language is another report.
-    call(&app, "GET", "/api/v1/tasks/done/report?lang=en", AUTH, None).await;
+    call(&app, "GET", &api("/tasks/done/report?lang=en"), AUTH, None).await;
     assert_eq!(fake.result_reads.load(Ordering::SeqCst), 4);
 }
 
@@ -334,14 +351,14 @@ async fn reads_again_after_a_failure_or_a_change_of_plan() {
 
     // A cluster that failed may report next time, so the report is not kept.
     for _ in 0..2 {
-        let (status, body, _) = call(&app, "GET", "/api/v1/tasks/down/report", AUTH, None).await;
+        let (status, body, _) = call(&app, "GET", &api("/tasks/down/report"), AUTH, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json_of(&body)["failedClusters"], json!(["host"]));
     }
     assert_eq!(reads(), 2);
 
-    call(&app, "GET", "/api/v1/tasks/done/report", AUTH, None).await;
-    call(&app, "GET", "/api/v1/tasks/done/report", AUTH, None).await;
+    call(&app, "GET", &api("/tasks/done/report"), AUTH, None).await;
+    call(&app, "GET", &api("/tasks/done/report"), AUTH, None).await;
     assert_eq!(reads(), 3);
     // Templates read the inspection task, so a changed task is a new report.
     fake.plans
@@ -351,7 +368,7 @@ async fn reads_again_after_a_failure_or_a_change_of_plan() {
         .unwrap()
         .metadata
         .resource_version = Some("2".into());
-    call(&app, "GET", "/api/v1/tasks/done/report", AUTH, None).await;
+    call(&app, "GET", &api("/tasks/done/report"), AUTH, None).await;
     assert_eq!(reads(), 4);
 }
 
@@ -365,7 +382,7 @@ async fn does_not_cache_reports_cut_short() {
         },
     );
     for _ in 0..2 {
-        let (status, body, _) = call(&app, "GET", "/api/v1/tasks/done/report", AUTH, None).await;
+        let (status, body, _) = call(&app, "GET", &api("/tasks/done/report"), AUTH, None).await;
         assert_eq!(status, StatusCode::OK);
         let document = json_of(&body);
         assert!(
@@ -399,7 +416,7 @@ async fn finds_the_inspection_task_by_label() {
         .insert(PLAN_NAME_LABEL.into(), "p-custom".into());
     fake.tasks.insert("labeled".into(), task);
     let (app, _) = app(fake);
-    let (_, body, _) = call(&app, "GET", "/api/v1/tasks/labeled/report", AUTH, None).await;
+    let (_, body, _) = call(&app, "GET", &api("/tasks/labeled/report"), AUTH, None).await;
     let document = json_of(&body);
     assert_eq!(document["template"]["name"], "custom");
     assert_eq!(document["title"], "Custom labeled");
@@ -416,7 +433,7 @@ async fn exports_finished_records_as_pdf() {
     let (status, body, headers) = call(
         &app,
         "POST",
-        "/api/v1/tasks/done/report/export",
+        &api("/tasks/done/report/export"),
         AUTH,
         Some(json!({ "name": "巡检报告 - 2026-11-30" })),
     )
@@ -434,7 +451,7 @@ async fn exports_finished_records_as_pdf() {
     let (status, _, _) = call(
         &app,
         "POST",
-        "/api/v1/tasks/busy/report/export",
+        &api("/tasks/busy/report/export"),
         AUTH,
         Some(json!({ "name": "x" })),
     )
@@ -446,7 +463,7 @@ async fn exports_finished_records_as_pdf() {
     let (status, body, _) = call(
         &app,
         "POST",
-        "/api/v1/tasks/down/report/export",
+        &api("/tasks/down/report/export"),
         AUTH,
         Some(json!({ "name": "x" })),
     )
@@ -462,7 +479,7 @@ async fn exports_finished_records_as_pdf() {
     let (status, _, _) = call(
         &app,
         "POST",
-        "/api/v1/tasks/done/report/export",
+        &api("/tasks/done/report/export"),
         AUTH,
         Some(json!({ "name": " " })),
     )
@@ -474,13 +491,13 @@ async fn exports_finished_records_as_pdf() {
 async fn serves_context_templates_and_previews() {
     let (app, _) = app(Fake::default().with_task("t", "p", "Succeeded"));
 
-    let (status, body, _) = call(&app, "GET", "/api/v1/tasks/t/context", AUTH, None).await;
+    let (status, body, _) = call(&app, "GET", &api("/tasks/t/context"), AUTH, None).await;
     assert_eq!(status, StatusCode::OK);
     let context = json_of(&body);
     assert_eq!(context["clusters"][0]["name"], "host");
     assert_eq!(context["findings"][0]["type"], "sysctl");
 
-    let (_, body, _) = call(&app, "GET", "/api/v1/templates", AUTH, None).await;
+    let (_, body, _) = call(&app, "GET", &api("/templates"), AUTH, None).await;
     let list = json_of(&body);
     let names: Vec<&str> = list["items"]
         .as_array()
@@ -498,14 +515,14 @@ async fn serves_context_templates_and_previews() {
     assert_eq!(generic["default"], true);
     assert_eq!(generic["status"], "ready");
 
-    let (status, body, _) = call(&app, "GET", "/api/v1/templates/custom", AUTH, None).await;
+    let (status, body, _) = call(&app, "GET", &api("/templates/custom"), AUTH, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_of(&body)["source"], CUSTOM);
 
     let (status, body, _) = call(
         &app,
         "POST",
-        "/api/v1/previews",
+        &api("/previews"),
         AUTH,
         Some(json!({ "template": "schemaVersion: 1\ndefaultLanguage: zh\ntitle: \"{{ oops\"\nblocks: []\n", "task": "t" })),
     )
@@ -516,7 +533,7 @@ async fn serves_context_templates_and_previews() {
     let (status, body, _) = call(
         &app,
         "POST",
-        "/api/v1/previews",
+        &api("/previews"),
         AUTH,
         Some(json!({ "template": CUSTOM, "task": "t" })),
     )
@@ -530,7 +547,7 @@ async fn serves_context_templates_and_previews() {
     let (_, body, _) = call(
         &app,
         "GET",
-        "/api/v1/tasks/t/context?tz=%2B08:00",
+        &api("/tasks/t/context?tz=%2B08:00"),
         AUTH,
         None,
     )
@@ -540,7 +557,7 @@ async fn serves_context_templates_and_previews() {
     // Requests that cannot be read fail with a JSON message too.
     let request = Request::builder()
         .method("POST")
-        .uri("/api/v1/previews")
+        .uri(api("/previews"))
         .header(header::AUTHORIZATION, "Bearer token")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from("{not json"))
@@ -550,14 +567,8 @@ async fn serves_context_templates_and_previews() {
     assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert!(json_of(&body)["message"].as_str().unwrap().contains("JSON"));
-    let (status, body, _) = call(
-        &app,
-        "GET",
-        "/api/v1/tasks/t/report?scope=bogus",
-        AUTH,
-        None,
-    )
-    .await;
+    let (status, body, _) =
+        call(&app, "GET", &api("/tasks/t/report?scope=bogus"), AUTH, None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(json_of(&body)["message"].is_string());
 

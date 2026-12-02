@@ -11,7 +11,7 @@
 - `kubectl apply` 或 Helm 更新后，报告服务通过 watch 在数秒内生效，不需要重启。
 - 加 `inspection.nexus.kubesphere.io/default-template: "true"` 标签设为平台默认模板；没有时使用内置 `generic`。多个模板带该标签时按名称取第一个，模板列表会提示冲突。
 - `generic`、`customized` 是内置模板名，同名 ConfigMap 会被忽略。
-- 模板加载失败时保留上一个可用版本继续渲染，`GET /api/v1/templates` 中该模板状态为 `stale` 并列出问题；从未成功加载的模板状态为 `failed`。
+- 模板加载失败时保留上一个可用版本继续渲染，`GET /kapis/inspection-report.nexus.kubesphere.io/v1alpha1/templates` 中该模板状态为 `stale` 并列出问题；从未成功加载的模板状态为 `failed`。
 - 巡检任务以注解 `inspection.nexus.kubesphere.io/report-template` 选择模板。
 
 ## 调试
@@ -19,7 +19,7 @@
 在部署前用预览接口试算，模板不合法时返回每个问题的位置：
 
 ```bash
-curl -X POST "$SERVER/api/v1/previews?scope=platform&lang=zh" \
+curl -X POST "$SERVER/kapis/inspection-report.nexus.kubesphere.io/v1alpha1/previews?scope=platform&lang=zh" \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d "$(jq -n --rawfile t template.yaml '{template: $t, task: "<record>"}')"
 ```
@@ -27,7 +27,7 @@ curl -X POST "$SERVER/api/v1/previews?scope=platform&lang=zh" \
 查看一条巡检记录的数据上下文，对照字段编写表达式：
 
 ```bash
-curl "$SERVER/api/v1/tasks/<record>/context?scope=platform" -H "Authorization: Bearer $TOKEN"
+curl "$SERVER/kapis/inspection-report.nexus.kubesphere.io/v1alpha1/tasks/<record>/context?scope=platform" -H "Authorization: Bearer $TOKEN"
 ```
 
 ## 文本与表达式

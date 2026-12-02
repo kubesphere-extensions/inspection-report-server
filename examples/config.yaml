@@ -4,6 +4,8 @@
 server:
   host: 0.0.0.0
   port: 8080
+  # API path prefix; Nexus forwards the APIService path unchanged.
+  base_path: /kapis/inspection-report.nexus.kubesphere.io/v1alpha1
 nexus:
   # API server that serves kapis/inspection.nexus.kubesphere.io/v1alpha1.
   url: http://ks-apiserver.kubesphere-system.svc

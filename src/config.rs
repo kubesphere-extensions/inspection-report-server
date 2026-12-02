@@ -31,14 +31,37 @@ pub struct Config {
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
+    /// Path under which the API is served. Nexus forwards the original
+    /// `/kapis/{group}/{version}/...` path of an `APIService` unchanged, so
+    /// this matches the registered group and version.
+    pub base_path: String,
 }
+
+/// Group and version the server registers with Nexus as an `APIService`.
+pub const DEFAULT_BASE_PATH: &str = "/kapis/inspection-report.nexus.kubesphere.io/v1alpha1";
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             host: "0.0.0.0".into(),
             port: 8080,
+            base_path: DEFAULT_BASE_PATH.into(),
         }
+    }
+}
+
+impl ServerConfig {
+    /// `base_path` without a trailing slash; it must start with `/` and
+    /// contain at least one segment.
+    pub fn base_path(&self) -> Result<&str> {
+        let path = self.base_path.trim_end_matches('/');
+        if !path.starts_with('/') || path.is_empty() {
+            return Err(Error::internal(format!(
+                "server.base_path must start with '/' and not be the root: {:?}",
+                self.base_path
+            )));
+        }
+        Ok(path)
     }
 }
 
@@ -157,5 +180,33 @@ impl Config {
             .map_err(|source| Error::Config {
                 source: Box::new(source),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(base_path: &str) -> ServerConfig {
+        ServerConfig {
+            base_path: base_path.into(),
+            ..ServerConfig::default()
+        }
+    }
+
+    #[test]
+    fn base_path_drops_the_trailing_slash() {
+        assert_eq!(server("/kapis/a/v1/").base_path().unwrap(), "/kapis/a/v1");
+        assert_eq!(
+            ServerConfig::default().base_path().unwrap(),
+            DEFAULT_BASE_PATH
+        );
+    }
+
+    #[test]
+    fn base_path_rejects_root_and_relative_paths() {
+        for path in ["", "/", "//", "kapis/a/v1"] {
+            assert!(server(path).base_path().is_err(), "{path:?}");
+        }
     }
 }
