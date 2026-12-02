@@ -43,23 +43,3 @@ jobs:
       # Includes the check that schemas/ matches the contract types.
       - name: Test
         run: cargo test --locked
-
-  image:
-    name: Build image
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      # Builds the image to check the Dockerfile; publishing is not set up yet.
-      - name: Build image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max

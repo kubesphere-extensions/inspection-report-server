@@ -1,0 +1,177 @@
+name: Image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: hub.kubesphere.com.cn
+  IMAGE_NAME: kubesphere/inspection-report-server
+  # Only main and v* tags publish, whether pushed or run by hand; anything
+  # else, pull requests included, only builds. Keep merge.if in sync.
+  PUBLISH: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+
+concurrency:
+  group: image-${{ github.event.pull_request.number || github.ref }}
+  # Never cancel a release build.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    # Native runners per architecture; compiling Rust under QEMU is too slow.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to KubeSphere Hub
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.KUBESPHERE_HUB_USERNAME }}
+          password: ${{ secrets.KUBESPHERE_HUB_PASSWORD }}
+
+      # Pushed by digest only; the merge job tags the multi-arch manifests.
+      # production builds every stage, so its cache covers debug as well.
+      - name: Build production image
+        id: production
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: production
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
+
+      - name: Build debug image
+        id: debug
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: debug
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+
+      - name: Export digests
+        if: env.PUBLISH == 'true'
+        env:
+          PRODUCTION: ${{ steps.production.outputs.digest }}
+          DEBUG: ${{ steps.debug.outputs.digest }}
+        run: |
+          mkdir -p digests
+          printf '%s\n' "$PRODUCTION" > "digests/production-${{ matrix.arch }}"
+          printf '%s\n' "$DEBUG" > "digests/debug-${{ matrix.arch }}"
+
+      - name: Upload digests
+        if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: digests/
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish ${{ matrix.variant }} manifest
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+    strategy:
+      matrix:
+        include:
+          - variant: production
+            suffix: ""
+          - variant: debug
+            suffix: -debug
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digests-*
+          path: digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to KubeSphere Hub
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.KUBESPHERE_HUB_USERNAME }}
+          password: ${{ secrets.KUBESPHERE_HUB_PASSWORD }}
+
+      # main → main, sha-<short>; v1.2.3 → 1.2.3, 1.2, latest.
+      # Pre-releases such as v1.2.3-rc.1 get only their full version.
+      # debug gets the same tags with a -debug suffix, latest included.
+      - name: Generate tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: |
+            suffix=${{ matrix.suffix }},onlatest=true
+          tags: |
+            type=ref,event=branch
+            type=sha,enable=${{ github.ref_type == 'branch' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Create and push manifest
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          tag_args=()
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then tag_args+=(--tag "$tag"); fi
+          done <<< "$TAGS"
+          if [ "${#tag_args[@]}" -eq 0 ]; then
+            echo "metadata-action produced no tags" >&2
+            exit 1
+          fi
+          # One digest per architecture the build matrix produced.
+          sources=()
+          for digest in "digests/${VARIANT}"-*; do
+            if [ -f "$digest" ]; then sources+=("${IMAGE}@$(cat "$digest")"); fi
+          done
+          if [ "${#sources[@]}" -eq 0 ]; then
+            echo "no ${VARIANT} digests found" >&2
+            exit 1
+          fi
+          docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
+
+      - name: Inspect image
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: docker buildx imagetools inspect "${IMAGE}:${VERSION}"
