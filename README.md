@@ -55,12 +55,12 @@ APP_TEMPLATES__DIR=./examples/templates cargo run
 
 [deploy/](deploy/) 是 kustomize 清单，部署到巡检服务的命名空间 `service-inspection`：
 
-| 文件                              | 内容                                                                                                                               |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `rbac.yaml`                       | ServiceAccount 与 Role，只读本命名空间的 ConfigMap（自定义模板）                                                                   |
-| `service.yaml`、`deployment.yaml` | ClusterIP Service 与 Deployment                                                                                                    |
-| `apiservice.yaml`                 | 注册到 Nexus 的 `APIService`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）                                  |
-| `entry.yaml`                      | 入口 `GlobalRole` 与 `GlobalRoleBinding`：所有已登录用户（`system:authenticated`）可调用 `POST /reports` 与 `POST /reports/export` |
+| 文件                              | 内容                                                                                                                                                                             |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rbac.yaml`                       | ServiceAccount 与 Role，只读本命名空间的 ConfigMap（自定义模板）                                                                                                                 |
+| `service.yaml`、`deployment.yaml` | ClusterIP Service 与 Deployment                                                                                                                                                  |
+| `apiservice.yaml`                 | 注册到 Nexus 的 `APIService`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）                                                                                |
+| `entry.yaml`                      | 入口 `GlobalRole` 与 `GlobalRoleBinding`：所有已登录用户（`system:authenticated`）可调用 `POST /reports`、`POST /reports/export`，以及 `GET /templates`、`GET /templates/{name}` |
 
 镜像 tag 在 `kustomization.yaml` 的 `images` 中修改，默认 `main`。
 
@@ -76,7 +76,7 @@ kubectl patch apiservice.service.nexus.kubesphere.io inspection-report \
   --subresource=status --type=merge -p '{"status":{"state":"Available"}}'
 ```
 
-`previews`、`contexts`、`templates` 不在入口规则内，只有 `global-admin` 这类拥有相应权限的角色可以访问。预览会渲染调用者提交的任意模板，应只开放给平台管理员。
+`previews`、`contexts` 和第二期的模板写接口不在入口规则内，只有 `global-admin` 这类拥有相应权限的角色可以访问。预览会渲染调用者提交的任意模板，应只开放给平台管理员。
 
 ## 部署要点
 
