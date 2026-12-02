@@ -97,15 +97,19 @@ fn load_fonts(dir: &Path, fonts: &mut Vec<Font>) {
 /// collection such as Noto CJK stay reclaimable page cache shared with other
 /// processes, and only the pages Typst touches are loaded.
 fn map_font(path: &Path) -> Option<memmap2::Mmap> {
-    let file = std::fs::File::open(path).ok()?;
-    // SAFETY: font directories are read-only for the server, such as the
-    // fonts of the image. Truncating a font file while it is mapped would
-    // crash the process; replacing it by rename or unlinking it is safe,
-    // since the mapping keeps the old file.
-    match unsafe { memmap2::Mmap::map(&file) } {
+    let mapped = std::fs::File::open(path).and_then(|file| {
+        // SAFETY: font directories are read-only for the server, such as
+        // the fonts of the image. Writing a font file in place while it is
+        // mapped, by truncating it or overwriting its bytes, breaks the
+        // contract of `Mmap::map`: it may crash the process or change bytes
+        // Typst holds as immutable. Replacing a file by rename or unlinking
+        // it is safe, since the mapping keeps the old file.
+        unsafe { memmap2::Mmap::map(&file) }
+    });
+    match mapped {
         Ok(data) => Some(data),
         Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "cannot map font file");
+            tracing::warn!(path = %path.display(), %error, "cannot load font file");
             None
         }
     }
@@ -507,6 +511,22 @@ mod tests {
         assert_eq!(typst_language("zh-TW"), ("zh".into(), Some("tw".into())));
         assert_eq!(typst_language("en"), ("en".into(), None));
         assert_eq!(typst_language("x"), ("en".into(), None));
+    }
+
+    #[test]
+    fn maps_the_fonts_of_a_directory() {
+        let dir = std::env::temp_dir().join(format!("fonts-{}", std::process::id()));
+        let nested = dir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let data = typst_assets::fonts().next().unwrap();
+        std::fs::write(nested.join("font.TTF"), data).unwrap();
+        std::fs::write(dir.join("readme.txt"), "not a font").unwrap();
+        let mut fonts = Vec::new();
+        load_fonts(&dir, &mut fonts);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let expected: Vec<Font> = Font::iter(Bytes::new(data)).collect();
+        assert_eq!(fonts.len(), expected.len());
+        assert_eq!(fonts[0].info(), expected[0].info());
     }
 
     #[test]
