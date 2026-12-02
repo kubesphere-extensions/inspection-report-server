@@ -28,29 +28,33 @@ UPDATE_SCHEMAS=1 cargo test schemas_are_current
 
 ```bash
 cp examples/config.yaml config.yaml
-APP_TEMPLATES__DIR=./examples/templates APP_NEXUS__URL=http://localhost:9090 cargo run
+APP_TEMPLATES__DIR=./examples/templates cargo run
 ```
 
 配置项见 [examples/config.yaml](examples/config.yaml)，每项都可用 `APP_` 前缀的环境变量覆盖（`__` 表示层级）。
 
 ## 接口
 
-接口挂在 `server.base_path` 下，默认 `/kapis/inspection-report.nexus.kubesphere.io/v1alpha1`，与注册到 Nexus 的 `APIService` 的 group/version 一致（Nexus 原样转发 `/kapis/{group}/{version}/...` 路径）。下表省略该前缀。所有 API 请求必须带 `Authorization`，报告服务以调用者身份访问 Nexus 巡检 API，自身不做授权。报告类请求接受 `scope=platform|cluster`（集群巡检另需 `tenant`、`region`）、`lang`、`tz` 与可选的 `template`。
+报告服务保持独立，不调用 Nexus 巡检 API 或其他服务：控制台从 Nexus 巡检 API 读取记录（`task`）、巡检任务（`plan`，可选）与 `type=json` 的逐集群结果（`results`），原样以 JSON 请求体提交。报告服务负责模板、渲染与 PDF，不做认证与授权，由 Nexus 负责。
 
-| 接口                               | 用途                                                            |
-| ---------------------------------- | --------------------------------------------------------------- |
-| `GET /tasks/{task}/report`         | 报告文档 `ReportDocument`                                       |
-| `POST /tasks/{task}/report/export` | 请求体 `{ name, lang?, template? }`，返回以 `name` 为标题的 PDF |
-| `GET /tasks/{task}/context`        | 记录的数据上下文                                                |
-| `GET /templates`                   | 模板列表与状态                                                  |
-| `GET /templates/{name}`            | 模板内容                                                        |
-| `POST /previews`                   | 请求体 `{ template, task, lang? }`，用未保存的模板试算          |
-| `GET /healthz`、`GET /readyz`      | 存活与就绪（模板加载完成后就绪），在根路径、不带前缀            |
+接口挂在 `server.base_path` 下，默认 `/kapis/inspection-report.nexus.kubesphere.io/v1alpha1`，与注册到 Nexus 的 `APIService` 的 group/version 一致（Nexus 原样转发 `/kapis/{group}/{version}/...` 路径）。下表省略该前缀。请求体的 JSON Schema 见 [schemas/](schemas/)。
+
+| 接口                          | 请求体                                                    | 用途                                       |
+| ----------------------------- | --------------------------------------------------------- | ------------------------------------------ |
+| `POST /reports`               | `{ task, plan?, results, scope?, lang?, tz?, template? }` | 报告文档 `ReportDocument`                  |
+| `POST /reports/export`        | 同上，另加 `name`                                         | 以 `name` 为标题的 PDF                     |
+| `POST /contexts`              | `{ task, plan?, results, scope?, lang?, tz? }`            | 数据上下文                                 |
+| `POST /previews`              | 同 `/contexts`，另加 `source`（模板 YAML）                | 用未保存的模板试算                         |
+| `GET /templates`              | -                                                         | 模板列表与状态                             |
+| `GET /templates/{name}`       | -                                                         | 模板内容                                   |
+| `GET /healthz`、`GET /readyz` | -                                                         | 存活与就绪（模板加载完成后就绪），不带前缀 |
+
+`template` 未指定时使用平台默认模板，指定的模板不存在时返回 404。请求体默认不超过 32 MiB（`server.max_body_bytes`）。
 
 ## 部署要点
 
-- 服务只以 ClusterIP 暴露，经 Nexus 转发访问：注册 `APIService`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）。服务只提供 HTTP，须用 `spec.url` 指向 `http://<service>.<namespace>.svc:8080`，并在服务就绪后把 `status.state` 置为 `Available`；`Authorization` 只检查存在性，由上游认证。
-- 服务账号需要在模板所在命名空间 `get`、`list`、`watch` ConfigMap。
+- 服务只以 ClusterIP 暴露，经 Nexus 转发访问：注册 `APIService`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）。服务只提供 HTTP，须用 `spec.url` 指向 `http://<service>.<namespace>.svc:8080`，并在服务就绪后把 `status.state` 置为 `Available`。
+- 服务不访问 Nexus 巡检 API，不需要配置其地址。服务账号只需要在模板所在命名空间 `get`、`list`、`watch` ConfigMap。
 - 镜像 `hub.kubesphere.com.cn/kubesphere/inspection-report-server`，支持 amd64 与 arm64；推送 main 时发布 `main`、`sha-<short>`，推送 `v*` tag 时发布 `<version>`、`<major>.<minor>`、`latest`。
 - 默认镜像基于 `gcr.io/distroless/cc-debian13:nonroot`，没有 shell；排查问题时改用同版本加 `-debug` 后缀的镜像（如 `1.2.3-debug`），基于 `debian:trixie-slim`，二进制和字体相同。两者都以 UID 65532 运行。
 - 镜像内置 `fonts-noto-cjk` 以渲染中文 PDF，见 [Dockerfile](Dockerfile)。

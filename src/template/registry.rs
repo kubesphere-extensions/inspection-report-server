@@ -21,7 +21,7 @@ use serde::Serialize;
 
 use super::{BUILTIN_TEMPLATES, FALLBACK_TEMPLATE, ReportTemplate, parse};
 use crate::{
-    document::{Notice, TemplateRef},
+    document::TemplateRef,
     engine::Engine,
     error::{Error, Result, TemplateIssue},
 };
@@ -64,7 +64,8 @@ impl TemplateEntry {
         }
     }
 
-    /// Version of the template that renders, for caching.
+    /// Version of the template that renders, which stays the last one that
+    /// loaded while a newer version fails.
     pub fn loaded_version(&self) -> Option<&str> {
         self.loaded.as_ref().map(|(_, version)| version.as_str())
     }
@@ -106,8 +107,6 @@ impl CustomSource {
 pub struct Selection {
     pub template: Arc<ReportTemplate>,
     pub reference: TemplateRef,
-    pub version: String,
-    pub notices: Vec<Notice>,
 }
 
 pub struct Registry {
@@ -281,47 +280,30 @@ impl Registry {
             .collect()
     }
 
-    /// The template for a report: one the request names, which must exist,
-    /// or the one the inspection task names, falling back to the default
-    /// with a notice, or the default.
-    pub fn select(
-        &self,
-        requested: Option<&str>,
-        configured: Option<&str>,
-        lang: &str,
-    ) -> Result<Selection> {
-        let usable = |name: &str| self.get(name).filter(|entry| entry.template().is_some());
-        if let Some(name) = requested {
-            let entry = usable(name).ok_or_else(|| Error::TemplateNotFound {
+    /// The template for a report: the one the request names, which must
+    /// exist and load, or the platform default.
+    pub fn select(&self, requested: Option<&str>) -> Result<Selection> {
+        let Some(name) = requested else {
+            return Ok(selection(self.default_entry()));
+        };
+        let entry = self
+            .get(name)
+            .filter(|entry| entry.template().is_some())
+            .ok_or_else(|| Error::TemplateNotFound {
                 name: name.to_owned(),
             })?;
-            return Ok(selection(entry, Vec::new()));
-        }
-        let mut notices = Vec::new();
-        if let Some(name) = configured {
-            match usable(name) {
-                Some(entry) => return Ok(selection(entry, notices)),
-                None => notices.push(Notice {
-                    code: "templateNotFound".into(),
-                    message: if lang.starts_with("zh") {
-                        format!("报告模板 {name} 不存在或不可用，已使用默认模板。")
-                    } else {
-                        format!("Report template {name} does not exist or cannot load; the default template is used.")
-                    },
-                }),
-            }
-        }
-        Ok(selection(self.default_entry(), notices))
+        Ok(selection(entry))
     }
 }
 
-fn selection(entry: TemplateEntry, notices: Vec<Notice>) -> Selection {
-    let (template, version) = entry.loaded.clone().expect("selected templates are loaded");
+fn selection(entry: TemplateEntry) -> Selection {
+    let template = entry
+        .template()
+        .cloned()
+        .expect("selected templates are loaded");
     Selection {
         template,
         reference: entry.reference(),
-        version,
-        notices,
     }
 }
 
@@ -429,24 +411,17 @@ mod tests {
     fn selects_templates() {
         let registry = registry();
         registry.apply(custom("mine", Some(VALID), "1", false));
-        assert!(matches!(
-            registry.select(Some("missing"), None, "zh"),
-            Err(Error::TemplateNotFound { .. })
-        ));
+        registry.apply(custom("broken", None, "1", false));
+        for name in ["missing", "broken"] {
+            assert!(matches!(
+                registry.select(Some(name)),
+                Err(Error::TemplateNotFound { .. })
+            ));
+        }
         assert_eq!(
-            registry
-                .select(Some("mine"), None, "zh")
-                .unwrap()
-                .reference
-                .name,
+            registry.select(Some("mine")).unwrap().reference.name,
             "mine"
         );
-        let fallback = registry.select(None, Some("missing"), "en").unwrap();
-        assert_eq!(fallback.reference.name, "generic");
-        assert_eq!(fallback.notices[0].code, "templateNotFound");
-        assert_eq!(
-            registry.select(None, Some("mine"), "zh").unwrap().version,
-            "1"
-        );
+        assert_eq!(registry.select(None).unwrap().reference.name, "generic");
     }
 }

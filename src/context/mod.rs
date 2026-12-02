@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::{
     engine::format::js_parse_number,
-    nexus::{ClusterResultDto, PlanDto, Scope, ScopeParams, TaskDto},
+    record::{ClusterResultDto, PlanDto, Scope, TaskDto},
 };
 
 /// Version of the data context contract. Bump it on breaking changes.
@@ -148,7 +148,7 @@ pub struct Finding {
 pub struct ContextInput<'a> {
     pub lang: &'a str,
     pub timezone: &'a str,
-    pub scope: &'a ScopeParams,
+    pub scope: Scope,
     pub task: &'a TaskDto,
     pub plan: Option<&'a PlanDto>,
     pub results: &'a [ClusterResultDto],
@@ -166,7 +166,7 @@ pub fn build(input: ContextInput<'_>) -> DataContext {
         schema_version: DATA_CONTEXT_VERSION,
         lang: input.lang.to_owned(),
         timezone: input.timezone.to_owned(),
-        scope: input.scope.scope,
+        scope: input.scope,
         task: TaskInfo {
             name: input.task.metadata.name.clone(),
             plan: plan_name.clone(),
@@ -463,7 +463,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::nexus::{ObjectMeta, TaskSpec, TaskStatus};
+    use crate::record::{ObjectMeta, TaskSpec, TaskStatus};
 
     fn task() -> TaskDto {
         TaskDto {
@@ -473,7 +473,6 @@ mod tests {
             },
             spec: Some(TaskSpec {
                 plan: Some("plan-1".into()),
-                ..Default::default()
             }),
             status: Some(TaskStatus {
                 phase: Some("Succeeded".into()),
@@ -514,11 +513,10 @@ mod tests {
                 result: None,
             },
         ];
-        let scope = ScopeParams::platform();
         let context = build(ContextInput {
             lang: "zh",
             timezone: "+00:00",
-            scope: &scope,
+            scope: Scope::Platform,
             task: &task(),
             plan: None,
             results: &results,

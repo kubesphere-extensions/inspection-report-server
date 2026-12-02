@@ -1,11 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use inspection_report_server::{
-    cache::ReportCache,
     config::Config,
     engine::Engine,
     error::{Error, Result},
-    nexus::NexusClient,
     pdf::PdfRenderer,
     server::{AppState, router},
     template::registry::{CustomSource, Registry, watch},
@@ -50,11 +48,6 @@ async fn main() -> Result<()> {
     let state = AppState {
         engine,
         registry,
-        source: Arc::new(NexusClient::new(
-            &config.nexus.url,
-            Duration::from_secs(config.nexus.timeout_seconds),
-        )?),
-        cache: ReportCache::new(config.cache.capacity),
         pdf: Arc::new(pdf),
     };
 
@@ -63,10 +56,13 @@ async fn main() -> Result<()> {
         .await
         .map_err(|error| Error::internal(format!("cannot listen on {address}: {error}")))?;
     tracing::info!(%address, %base_path, "inspection report server is listening");
-    axum::serve(listener, router(state, &base_path))
-        .with_graceful_shutdown(shutdown())
-        .await
-        .map_err(|error| Error::internal(format!("server failed: {error}")))
+    axum::serve(
+        listener,
+        router(state, &base_path, config.server.max_body_bytes),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await
+    .map_err(|error| Error::internal(format!("server failed: {error}")))
 }
 
 /// Custom templates from `*.yaml` files, named by file stem.

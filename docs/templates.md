@@ -12,22 +12,34 @@
 - 加 `inspection.nexus.kubesphere.io/default-template: "true"` 标签设为平台默认模板；没有时使用内置 `generic`。多个模板带该标签时按名称取第一个，模板列表会提示冲突。
 - `generic`、`customized` 是内置模板名，同名 ConfigMap 会被忽略。
 - 模板加载失败时保留上一个可用版本继续渲染，`GET /kapis/inspection-report.nexus.kubesphere.io/v1alpha1/templates` 中该模板状态为 `stale` 并列出问题；从未成功加载的模板状态为 `failed`。
-- 巡检任务以注解 `inspection.nexus.kubesphere.io/report-template` 选择模板。
+- 报告请求以 `template` 字段选择模板，未指定时使用平台默认模板；控制台负责记录巡检任务选用的模板并在请求中带上。
 
 ## 调试
+
+报告服务不读取巡检数据，调试时先从 Nexus 巡检 API 取出一条记录的原始数据，再提交给报告服务。`$NEXUS` 为 Nexus 地址，`$TOKEN` 为可读取该记录的用户 token：
+
+```bash
+INSPECTION=$NEXUS/kapis/inspection.nexus.kubesphere.io/v1alpha1/services/inspection
+REPORT=$NEXUS/kapis/inspection-report.nexus.kubesphere.io/v1alpha1
+AUTH="Authorization: Bearer $TOKEN"
+curl -sH "$AUTH" "$INSPECTION/tasks/<record>?scope=platform" > task.json
+curl -sH "$AUTH" "$INSPECTION/plans/<plan>?scope=platform" > plan.json
+curl -sH "$AUTH" "$INSPECTION/tasks/<record>/report?scope=platform&type=json" > results.json
+jq -n --slurpfile t task.json --slurpfile p plan.json --slurpfile r results.json \
+  '{task: $t[0], plan: $p[0], results: $r[0].items, scope: "platform", lang: "zh"}' > record.json
+```
+
+查看数据上下文，对照字段编写表达式：
+
+```bash
+curl -sH "$AUTH" -H 'Content-Type: application/json' -X POST "$REPORT/contexts" -d @record.json
+```
 
 在部署前用预览接口试算，模板不合法时返回每个问题的位置：
 
 ```bash
-curl -X POST "$SERVER/kapis/inspection-report.nexus.kubesphere.io/v1alpha1/previews?scope=platform&lang=zh" \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d "$(jq -n --rawfile t template.yaml '{template: $t, task: "<record>"}')"
-```
-
-查看一条巡检记录的数据上下文，对照字段编写表达式：
-
-```bash
-curl "$SERVER/kapis/inspection-report.nexus.kubesphere.io/v1alpha1/tasks/<record>/context?scope=platform" -H "Authorization: Bearer $TOKEN"
+jq --rawfile s template.yaml '. + {source: $s}' record.json |
+  curl -sH "$AUTH" -H 'Content-Type: application/json' -X POST "$REPORT/previews" -d @-
 ```
 
 ## 文本与表达式

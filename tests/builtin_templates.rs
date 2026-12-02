@@ -8,7 +8,7 @@ use inspection_report_server::{
     context::{ContextInput, build},
     document::{ReportBlock, ReportDocument, ReportText, TemplateRef},
     engine::{Engine, Limits, RenderInput},
-    nexus::{ClusterResultDto, ObjectMeta, Scope, ScopeParams, TaskDto, TaskSpec, TaskStatus},
+    record::{ClusterResultDto, ObjectMeta, Scope, TaskDto, TaskSpec, TaskStatus},
     template::{BUILTIN_TEMPLATES, parse},
 };
 use serde_json::{Value, json};
@@ -84,7 +84,6 @@ fn render(name: &str, scope: Scope) -> ReportDocument {
         },
         spec: Some(TaskSpec {
             plan: Some("plan-1".into()),
-            ..Default::default()
         }),
         status: Some(TaskStatus {
             phase: Some("Succeeded".into()),
@@ -104,14 +103,10 @@ fn render(name: &str, scope: Scope) -> ReportDocument {
             ..Default::default()
         },
     ];
-    let scope = ScopeParams {
-        scope,
-        ..Default::default()
-    };
     let context = build(ContextInput {
         lang: "zh",
         timezone: "+08:00",
-        scope: &scope,
+        scope,
         task: &task,
         plan: None,
         results: &results,

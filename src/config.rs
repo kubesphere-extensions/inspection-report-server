@@ -1,6 +1,6 @@
 //! Configuration, read from `/etc/inspection-report-server/config.yaml`,
 //! `./config.yaml` and `APP_` environment variables (`__` nests, such as
-//! `APP_NEXUS__URL`), each overriding the one before.
+//! `APP_SERVER__PORT`), each overriding the one before.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -19,10 +19,8 @@ use crate::{
 #[serde(default)]
 pub struct Config {
     pub server: ServerConfig,
-    pub nexus: NexusConfig,
     pub templates: TemplatesConfig,
     pub render: RenderConfig,
-    pub cache: CacheConfig,
     pub fonts: FontsConfig,
 }
 
@@ -35,6 +33,9 @@ pub struct ServerConfig {
     /// `/kapis/{group}/{version}/...` path of an `APIService` unchanged, so
     /// this matches the registered group and version.
     pub base_path: String,
+    /// Largest request body, which carries the results of every cluster of
+    /// a record; larger requests fail with 413.
+    pub max_body_bytes: usize,
 }
 
 /// Group and version the server registers with Nexus as an `APIService`.
@@ -46,6 +47,7 @@ impl Default for ServerConfig {
             host: "0.0.0.0".into(),
             port: 8080,
             base_path: DEFAULT_BASE_PATH.into(),
+            max_body_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -75,23 +77,6 @@ impl ServerConfig {
             )));
         }
         Ok(path)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct NexusConfig {
-    /// Address of the API server that serves the Nexus inspection API.
-    pub url: String,
-    pub timeout_seconds: u64,
-}
-
-impl Default for NexusConfig {
-    fn default() -> Self {
-        Self {
-            url: "http://ks-apiserver.kubesphere-system.svc".into(),
-            timeout_seconds: 30,
-        }
     }
 }
 
@@ -151,19 +136,6 @@ impl RenderConfig {
             max_rows: self.max_rows,
             max_logo_bytes: self.max_logo_bytes,
         }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CacheConfig {
-    /// Rendered reports of finished records kept in memory.
-    pub capacity: usize,
-}
-
-impl Default for CacheConfig {
-    fn default() -> Self {
-        Self { capacity: 256 }
     }
 }
 

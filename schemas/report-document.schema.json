@@ -18,7 +18,7 @@
     "Notice": {
       "properties": {
         "code": {
-          "description": "Stable identifier, such as `templateNotFound`.",
+          "description": "Stable identifier, such as `renderTimeout`.",
           "type": "string"
         },
         "message": {
@@ -348,7 +348,7 @@
       "type": "string"
     },
     "notices": {
-      "description": "Messages for the reader, such as a template that fell back to the default.",
+      "description": "Messages for the reader, such as a render that ran out of time.",
       "items": {
         "$ref": "#/$defs/Notice"
       },

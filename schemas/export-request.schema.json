@@ -1,0 +1,215 @@
+{
+  "$defs": {
+    "ClusterResultDto": {
+      "description": "The KubeEye result of one cluster of a record.",
+      "properties": {
+        "cluster": {
+          "type": "string"
+        },
+        "error": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "result": {
+          "additionalProperties": true,
+          "default": null,
+          "description": "The `InspectResult` as KubeEye stored it (`type=json`). Only an\nobject or null is accepted, so a result serialized once more (a JSON\nstring) fails the request instead of reading as an empty result.",
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "cluster"
+      ],
+      "type": "object"
+    },
+    "ObjectMeta": {
+      "properties": {
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "PlanDto": {
+      "description": "An inspection task (KubeEye `InspectPlan`).",
+      "properties": {
+        "metadata": {
+          "$ref": "#/$defs/ObjectMeta"
+        },
+        "spec": {
+          "default": null
+        }
+      },
+      "required": [
+        "metadata"
+      ],
+      "type": "object"
+    },
+    "Scope": {
+      "enum": [
+        "platform",
+        "cluster"
+      ],
+      "type": "string"
+    },
+    "TaskDto": {
+      "description": "An inspection record (KubeEye `InspectTask`). Fields the server does not\nread are accepted and ignored.",
+      "properties": {
+        "metadata": {
+          "$ref": "#/$defs/ObjectMeta"
+        },
+        "spec": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "metadata"
+      ],
+      "type": "object"
+    },
+    "TaskSpec": {
+      "properties": {
+        "plan": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TaskStatus": {
+      "properties": {
+        "completionTime": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "startTime": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Body of `POST /reports/export`.",
+  "properties": {
+    "lang": {
+      "description": "Report language, such as `zh` or `en`; `zh` by default.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "name": {
+      "description": "Name of the PDF.",
+      "type": "string"
+    },
+    "plan": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PlanDto"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Its inspection task (`GET .../plans/{plan}`), when there is one."
+    },
+    "results": {
+      "description": "The results of its clusters (`GET .../tasks/{task}/report?type=json`,\nthe `items`). Required, so that a missing or misnamed field is not\ntaken for a record without clusters; `[]` means none.",
+      "items": {
+        "$ref": "#/$defs/ClusterResultDto"
+      },
+      "type": "array"
+    },
+    "scope": {
+      "$ref": "#/$defs/Scope",
+      "default": "platform",
+      "description": "Whether this is a platform or a cluster inspection."
+    },
+    "task": {
+      "$ref": "#/$defs/TaskDto",
+      "description": "The record (`GET .../tasks/{task}`)."
+    },
+    "template": {
+      "description": "Template to render with; the platform default when unset.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tz": {
+      "description": "Time zone of times in the report, such as `+08:00`; UTC by default.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "task",
+    "results",
+    "name"
+  ],
+  "title": "ExportBody",
+  "type": "object"
+}

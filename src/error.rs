@@ -17,9 +17,6 @@ pub struct TemplateIssue {
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub))]
 pub enum Error {
-    #[snafu(display("missing Authorization header"))]
-    MissingAuth,
-
     #[snafu(display("{message}"))]
     BadRequest { message: String },
 
@@ -46,10 +43,6 @@ pub enum Error {
     #[snafu(display("no cluster of inspection record {name} has results to export"))]
     NothingToExport { name: String },
 
-    /// The inspection API answered with an error, or could not be reached.
-    #[snafu(display("{message}"))]
-    Upstream { status: u16, message: String },
-
     #[snafu(display("rendering the report took too long"))]
     RenderTimeout,
 
@@ -72,13 +65,6 @@ impl Error {
         }
     }
 
-    pub fn upstream(status: u16, message: impl Into<String>) -> Self {
-        Error::Upstream {
-            status,
-            message: message.into(),
-        }
-    }
-
     pub fn internal(message: impl Into<String>) -> Self {
         Error::Internal {
             message: message.into(),
@@ -87,7 +73,6 @@ impl Error {
 
     pub fn status(&self) -> StatusCode {
         match self {
-            Error::MissingAuth => StatusCode::UNAUTHORIZED,
             Error::BadRequest { .. } | Error::InvalidTemplate { .. } => StatusCode::BAD_REQUEST,
             Error::InvalidRequest { status, .. } => {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_REQUEST)
@@ -96,10 +81,6 @@ impl Error {
             Error::TemplateReadOnly { .. }
             | Error::NotFinished { .. }
             | Error::NothingToExport { .. } => StatusCode::CONFLICT,
-            // Pass on what the inspection API decided, such as 403, 404 or 503.
-            Error::Upstream { status, .. } => {
-                StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
-            }
             Error::RenderTimeout => StatusCode::UNPROCESSABLE_ENTITY,
             Error::Pdf { .. } | Error::Config { .. } | Error::Internal { .. } => {
                 StatusCode::INTERNAL_SERVER_ERROR
