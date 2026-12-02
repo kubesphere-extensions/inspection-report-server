@@ -196,7 +196,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 | `POST/PUT/DELETE /templates[/{name}]` | 模板                                                      | 校验后写入 ConfigMap                                   | 第二期 |
 | `PUT /default-template`               | 模板名                                                    | 设置平台默认模板                                       | 第二期 |
 
-- `task`、`results` 必填（没有集群结果时显式传 `[]`），`plan` 可省略。三者是控制台从 Nexus 巡检 API 读到的原样数据：`GET tasks/{name}` 的记录、`GET plans/{plan}` 的巡检任务、`GET tasks/{name}/report?type=json` 的 `items`。不认识的字段忽略。
+- `task`、`results` 必填（没有集群结果时显式传 `[]`），`plan` 可省略。三者是控制台从 Nexus 巡检 API 读到的原样数据：`GET tasks/{name}` 的记录、`GET plans/{plan}` 的巡检任务、`GET tasks/{name}/report?type=json` 的 `items`。不认识的字段忽略；`results[].result` 只接受对象或 `null`，类型不符（如多序列化一次成为字符串）时返回 422。
 - `scope` 为 `platform`（默认）或 `cluster`，只决定数据上下文的 `scope`。
 - `lang` 默认 `zh`；`tz` 如 `+08:00`，默认 UTC，用于报告中的时间。
 - 请求体不超过 `server.max_body_bytes`（默认 32 MiB），超出返回 413。

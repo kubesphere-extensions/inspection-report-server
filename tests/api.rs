@@ -217,6 +217,11 @@ async fn rejects_bad_requests_with_json_errors() {
         // for a record without clusters.
         json!({ "task": record("t", "Succeeded")["task"] }),
         json!({ "task": record("t", "Succeeded")["task"], "items": [] }),
+        // A result serialized twice is a string, not an empty result.
+        with(
+            record("t", "Succeeded"),
+            json!({ "results": [ { "cluster": "host", "result": "{\"spec\":{}}" } ] }),
+        ),
     ] {
         let (status, response, _) = call(&app, "POST", &api("/reports"), Some(body.clone())).await;
         assert!(status.is_client_error(), "{body}: {status}");
@@ -234,6 +239,22 @@ async fn rejects_bad_requests_with_json_errors() {
     assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert!(json_of(&body)["message"].as_str().unwrap().contains("JSON"));
+}
+
+#[tokio::test]
+async fn refuses_results_that_are_not_objects() {
+    let app = app();
+    let mut twice = record("t", "Succeeded");
+    twice["results"][0]["result"] = json!(twice["results"][0]["result"].to_string());
+    for (path, body) in [
+        ("/reports", twice.clone()),
+        ("/reports/export", with(twice, json!({ "name": "x" }))),
+    ] {
+        let (status, response, _) = call(&app, "POST", &api(path), Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+        let message = json_of(&response)["message"].as_str().unwrap().to_owned();
+        assert!(message.contains("InspectResult object"), "{message}");
+    }
 }
 
 #[tokio::test]

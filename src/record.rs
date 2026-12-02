@@ -110,11 +110,39 @@ pub struct ClusterResultDto {
     pub cluster: String,
     #[serde(default)]
     pub provider: Option<String>,
-    /// The `InspectResult` as KubeEye stored it (`type=json`).
-    #[serde(default)]
+    /// The `InspectResult` as KubeEye stored it (`type=json`). Only an
+    /// object or null is accepted, so a result serialized once more (a JSON
+    /// string) fails the request instead of reading as an empty result.
+    #[serde(default, deserialize_with = "inspect_result")]
+    #[schemars(with = "Option<serde_json::Map<String, Value>>")]
     pub result: Option<Value>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// `null` or an object, kept as a `Value` for the paths templates read.
+fn inspect_result<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(value @ Value::Object(_)) => Ok(Some(value)),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "result must be an InspectResult object or null, not {}",
+            kind(&other)
+        ))),
+    }
+}
+
+fn kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
 
 /// The data of one report: a record, its inspection task and the results of
@@ -167,5 +195,34 @@ mod tests {
             "items": []
         }));
         assert!(missing.unwrap_err().to_string().contains("results"));
+    }
+
+    #[test]
+    fn takes_results_as_objects_only() {
+        let parse = |result: Value| {
+            serde_json::from_value::<ClusterResultDto>(serde_json::json!({
+                "cluster": "host",
+                "result": result
+            }))
+        };
+        assert!(
+            parse(serde_json::json!({ "spec": {} }))
+                .unwrap()
+                .result
+                .is_some()
+        );
+        assert!(parse(Value::Null).unwrap().result.is_none());
+        let absent: ClusterResultDto =
+            serde_json::from_value(serde_json::json!({ "cluster": "host" })).unwrap();
+        assert!(absent.result.is_none());
+        for wrong in [
+            serde_json::json!("{\"spec\":{}}"),
+            serde_json::json!([]),
+            serde_json::json!(1),
+            serde_json::json!(true),
+        ] {
+            let error = parse(wrong.clone()).unwrap_err().to_string();
+            assert!(error.contains("InspectResult object"), "{wrong}: {error}");
+        }
     }
 }

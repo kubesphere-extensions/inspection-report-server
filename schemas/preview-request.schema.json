@@ -21,8 +21,13 @@
           ]
         },
         "result": {
+          "additionalProperties": true,
           "default": null,
-          "description": "The `InspectResult` as KubeEye stored it (`type=json`)."
+          "description": "The `InspectResult` as KubeEye stored it (`type=json`). Only an\nobject or null is accepted, so a result serialized once more (a JSON\nstring) fails the request instead of reading as an empty result.",
+          "type": [
+            "object",
+            "null"
+          ]
         }
       },
       "required": [
