@@ -51,5 +51,7 @@ APP_TEMPLATES__DIR=./examples/templates APP_NEXUS__URL=http://localhost:9090 car
 
 - 服务只以 ClusterIP 暴露，经 Nexus 转发访问；`Authorization` 只检查存在性，由上游认证。
 - 服务账号需要在模板所在命名空间 `get`、`list`、`watch` ConfigMap。
-- 镜像安装 `fonts-noto-cjk` 以渲染中文 PDF，见 [Dockerfile](Dockerfile)。
+- 镜像 `hub.kubesphere.com.cn/kubesphere/inspection-report-server`，支持 amd64 与 arm64；推送 main 时发布 `main`、`sha-<short>`，推送 `v*` tag 时发布 `<version>`、`<major>.<minor>`、`latest`。
+- 默认镜像基于 `gcr.io/distroless/cc-debian13:nonroot`，没有 shell；排查问题时改用同版本加 `-debug` 后缀的镜像（如 `1.2.3-debug`），基于 `debian:trixie-slim`，二进制和字体相同。两者都以 UID 65532 运行。
+- 镜像内置 `fonts-noto-cjk` 以渲染中文 PDF，见 [Dockerfile](Dockerfile)。
 - `fonts.dirs`（默认 `/usr/share/fonts`）下的字体以 mmap 方式加载，目录须只读：映射期间原地修改字体文件（截断或覆写内容）属于未定义行为，可能导致进程崩溃或读到被改动的字体数据；整体替换或删除文件不受影响。
