@@ -1677,6 +1677,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "lru",
+ "memmap2",
  "minijinja",
  "reqwest",
  "schemars",
