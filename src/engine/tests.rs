@@ -588,6 +588,11 @@ fn writes_paper_names_as_typst_reads_them() {
     assert_eq!(document.pdf.paper, "a4");
 }
 
+/// A 1 by 1 PNG, in base64.
+const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+/// A 5000 by 1 PNG: small to send, wider than a logo may be.
+const PNG_5000X1: &str = "iVBORw0KGgoAAAANSUhEUgAAE4gAAAABCAAAAAAXehtUAAAAHElEQVR42u3BMQEAAADCoPVPbQo/oAAAAACAuwETiQABoJhm3QAAAABJRU5ErkJggg==";
+
 #[test]
 fn checks_that_the_logo_is_an_image() {
     use base64::Engine as _;
@@ -601,11 +606,10 @@ fn checks_that_the_logo_is_an_image() {
         engine.validate(&template)
     };
     let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
-    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-    assert!(issues(format!("data:image/png;base64,{PNG}")).is_empty());
+    assert!(issues(format!("data:image/png;base64,{PNG_1X1}")).is_empty());
 
     let png = base64::engine::general_purpose::STANDARD
-        .decode(PNG)
+        .decode(PNG_1X1)
         .unwrap();
     let truncated = issues(format!("data:image/png;base64,{}", encode(&png[..30])));
     assert_eq!(truncated[0].path, "pdf.logo", "{truncated:?}");
@@ -621,9 +625,7 @@ fn checks_that_the_logo_is_an_image() {
         ))
         .is_empty()
     );
-    // 5000 by 1 pixels: small to send, wider than a logo may be.
-    const WIDE: &str = "iVBORw0KGgoAAAANSUhEUgAAE4gAAAABCAAAAAAXehtUAAAAHElEQVR42u3BMQEAAADCoPVPbQo/oAAAAACAuwETiQABoJhm3QAAAABJRU5ErkJggg==";
-    let wide = issues(format!("data:image/png;base64,{WIDE}"));
+    let wide = issues(format!("data:image/png;base64,{PNG_5000X1}"));
     assert_eq!(wide[0].path, "pdf.logo", "{wide:?}");
 
     // Compressed SVG inflates without a bound: refused alone and embedded.
@@ -652,12 +654,11 @@ fn checks_that_the_logo_is_an_image() {
 #[test]
 fn does_not_read_the_files_an_svg_names() {
     use base64::Engine as _;
-    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
     let path = std::env::temp_dir().join(format!("logo-{}.png", std::process::id()));
     std::fs::write(
         &path,
         base64::engine::general_purpose::STANDARD
-            .decode(PNG)
+            .decode(PNG_1X1)
             .unwrap(),
     )
     .unwrap();
@@ -729,4 +730,82 @@ blocks:
         matches!(&document.blocks[2], ReportBlock::Section { title: Some(title), .. } if title == "2")
     );
     assert!(!document.timed_out());
+}
+
+/// An SVG logo of 10 by 10 units holding `body`.
+fn svg_logo(body: &str) -> String {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">{body}</svg>"#
+    )
+}
+
+fn embedded_image(mime: &str, base64: &str) -> String {
+    format!(r#"<image width="10" height="10" xlink:href="data:{mime};base64,{base64}"/>"#)
+}
+
+/// A group whose filter covers `side` by `side` units, however small the
+/// logo shows it.
+fn filtered_region(side: u32) -> String {
+    format!(
+        r#"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="{side}" height="{side}"><feFlood flood-color="red"/></filter><g filter="url(#f)"><rect width="10" height="10"/></g>"#
+    )
+}
+
+#[test]
+fn checks_the_images_an_svg_logo_embeds() {
+    use base64::Engine as _;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let check = |body: String| parse_svg(svg_logo(&body).as_bytes()).map(drop);
+    assert_eq!(check(embedded_image("image/png", PNG_1X1)), Ok(()));
+    // The same PNG as text, which usvg tells by its bytes.
+    assert_eq!(check(embedded_image("text/plain", PNG_1X1)), Ok(()));
+
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(PNG_1X1)
+        .unwrap();
+    for refused in [
+        embedded_image("image/png", PNG_5000X1),
+        embedded_image("text/plain", PNG_5000X1),
+        embedded_image("image/png", &encode(&png[..30])),
+        embedded_image("image/webp", &encode(b"RIFF\0\0\0\0WEBPVP8 ")),
+    ] {
+        let error = check(refused.clone()).unwrap_err();
+        assert!(error.contains("embeds"), "{refused}: {error}");
+    }
+}
+
+#[test]
+fn bounds_the_pixels_an_svg_logo_takes_to_export() {
+    let check = |body: String| parse_svg(svg_logo(&body).as_bytes()).map(drop);
+    // A shadow as small as the logo.
+    assert_eq!(
+        check(
+            r#"<filter id="s"><feGaussianBlur stdDeviation="1"/></filter><g filter="url(#s)"><rect width="10" height="10"/></g>"#
+                .to_owned()
+        ),
+        Ok(())
+    );
+    let error = check(filtered_region(10_000)).unwrap_err();
+    assert!(error.contains("pixels"), "{error}");
+    let error = check(format!(
+        r#"<g transform="scale(0.001)">{}</g>"#,
+        filtered_region(10_000)
+    ))
+    .unwrap_err();
+    assert!(error.contains("pixels"), "{error}");
+
+    // Images and filters share the budget: 2700² × 1.5² is within it, a
+    // 1000 by 1000 image more is not.
+    assert_eq!(check(filtered_region(2700)), Ok(()));
+    let mut png = Vec::new();
+    image::GrayImage::new(1000, 1000)
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let png = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(png)
+    };
+    assert_eq!(check(embedded_image("image/png", &png)), Ok(()));
+    let error = check(filtered_region(2700) + &embedded_image("image/png", &png)).unwrap_err();
+    assert!(error.contains("pixels"), "{error}");
 }

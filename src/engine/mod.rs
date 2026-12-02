@@ -10,7 +10,7 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     io::Cursor,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -394,58 +394,133 @@ pub fn decode_logo(uri: &str, max_bytes: usize) -> Result<(&'static str, Vec<u8>
 /// Largest width and height of a logo, in pixels.
 pub const MAX_LOGO_SIDE: u32 = 4096;
 
-/// Fails unless the logo decodes as the image its data URI declares, so a
-/// broken logo is found on load rather than on every export. It decodes
-/// with bounded memory and keeps nothing: Typst's decoders memoize for the
-/// whole process, and previews would pile up their logos there.
+/// Most pixels exporting a logo may take: those of the images it decodes
+/// and of the SVG filters it rasterizes, together.
+pub const MAX_LOGO_PIXELS: u64 = MAX_LOGO_SIDE as u64 * MAX_LOGO_SIDE as u64;
+
+/// How much svg2pdf scales a region it rasterizes for SVG filters.
+const FILTER_RASTER_SCALE: f64 = 1.5;
+
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// Fails unless the logo decodes as the image its data URI declares and
+/// exports within its pixel budget, so a broken logo is found on load
+/// rather than on every export. It decodes with bounded memory and keeps
+/// nothing: Typst's decoders memoize for the whole process, and previews
+/// would pile up their logos there.
 fn check_image(extension: &str, bytes: Vec<u8>) -> Result<(), String> {
-    let decoded = match extension {
-        "svg" => parse_svg(&bytes).map(drop),
-        _ => {
-            let format = if extension == "png" {
-                image::ImageFormat::Png
-            } else {
-                image::ImageFormat::Jpeg
-            };
-            let mut reader = image::ImageReader::with_format(Cursor::new(&bytes), format);
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(MAX_LOGO_SIDE);
-            limits.max_image_height = Some(MAX_LOGO_SIDE);
-            limits.max_alloc = Some(u64::from(MAX_LOGO_SIDE).pow(2) * 4);
-            reader.limits(limits);
-            reader.decode().map(drop).map_err(|error| error.to_string())
-        }
+    let format = match extension {
+        "svg" => return parse_svg(&bytes).map(drop),
+        "png" => image::ImageFormat::Png,
+        _ => image::ImageFormat::Jpeg,
     };
-    decoded.map_err(|error| format!("the logo is not a readable {extension} image: {error}"))
+    decode_raster(format, &bytes)
+        .map(drop)
+        .map_err(|error| format!("the logo is not a readable {extension} image: {error}"))
+}
+
+/// Decodes an image no larger than a logo may be, returning its pixels.
+fn decode_raster(format: image::ImageFormat, bytes: &[u8]) -> Result<u64, String> {
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_LOGO_SIDE);
+    limits.max_image_height = Some(MAX_LOGO_SIDE);
+    limits.max_alloc = Some(MAX_LOGO_PIXELS * 4);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|error| error.to_string())?;
+    Ok(u64::from(image.width()) * u64::from(image.height()))
 }
 
 /// Parses an SVG logo the way Typst exports it, never reading the files it
 /// names. Compressed SVG inflates without a bound, so it is refused, also
-/// in the images an SVG embeds, and Typst never sees it on export.
+/// in the images an SVG embeds, and Typst never sees it on export. svg2pdf
+/// decodes the embedded images and rasterizes filters, so they share the
+/// pixel budget of a logo.
 fn parse_svg(bytes: &[u8]) -> Result<usvg::Tree, String> {
-    const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
     let text = std::str::from_utf8(bytes)
-        .map_err(|_| "it is not SVG text; compressed SVG is not accepted".to_owned())?;
-    let compressed = AtomicBool::new(false);
-    let options = usvg::Options {
-        resources_dir: None,
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: Box::new(|mime, data, options| {
-                if data.starts_with(&GZIP_MAGIC) {
-                    compressed.store(true, Ordering::Relaxed);
-                    return None;
-                }
-                (usvg::ImageHrefResolver::default_data_resolver())(mime, data, options)
-            }),
-            resolve_string: Box::new(|_, _| None),
-        },
-        ..usvg::Options::default()
+        .map_err(|_| "the logo is not SVG text; compressed SVG is not accepted".to_owned())?;
+    // Pixels of the embedded images so far, or why one is refused.
+    let embedded = Mutex::new(Ok(0));
+    let tree = {
+        let options = usvg::Options {
+            resources_dir: None,
+            image_href_resolver: usvg::ImageHrefResolver {
+                resolve_data: Box::new(|mime, data, options| {
+                    let mut cost = embedded.lock().unwrap_or_else(PoisonError::into_inner);
+                    let spent = *cost.as_ref().ok()?;
+                    *cost = embedded_pixels(mime, &data).map(|pixels| spent + pixels);
+                    if cost.as_ref().is_ok_and(|pixels| *pixels > MAX_LOGO_PIXELS) {
+                        *cost = Err(format!(
+                            "the images the logo embeds have more than {MAX_LOGO_PIXELS} pixels"
+                        ));
+                    }
+                    if cost.is_err() {
+                        return None;
+                    }
+                    drop(cost);
+                    (usvg::ImageHrefResolver::default_data_resolver())(mime, data, options)
+                }),
+                resolve_string: Box::new(|_, _| None),
+            },
+            ..usvg::Options::default()
+        };
+        usvg::Tree::from_str(text, &options)
+            .map_err(|error| format!("the logo is not a readable svg image: {error}"))?
     };
-    let tree = usvg::Tree::from_str(text, &options).map_err(|error| error.to_string())?;
-    if compressed.load(Ordering::Relaxed) {
-        return Err("it embeds a compressed SVG, which is not accepted".to_owned());
+    let embedded = embedded
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)?;
+    if embedded as f64 + filter_pixels(tree.root()) > MAX_LOGO_PIXELS as f64 {
+        return Err(format!(
+            "the logo needs more than {MAX_LOGO_PIXELS} pixels for its images and filters"
+        ));
     }
     Ok(tree)
+}
+
+/// Pixels svg2pdf decodes for an image an SVG logo embeds. usvg reads the
+/// rest as nested SVG, whose filters count with the others, or skips it.
+fn embedded_pixels(mime: &str, data: &[u8]) -> Result<u64, String> {
+    use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+    if data.starts_with(&GZIP_MAGIC) {
+        return Err("the logo embeds a compressed SVG, which is not accepted".to_owned());
+    }
+    let format = match mime {
+        "image/jpg" | "image/jpeg" => Jpeg,
+        "image/png" => Png,
+        "image/gif" => Gif,
+        "image/webp" => WebP,
+        "text/plain" => match image::guess_format(data) {
+            Ok(format @ (Jpeg | Png | Gif | WebP)) => format,
+            _ => return Ok(0),
+        },
+        _ => return Ok(0),
+    };
+    if format == WebP {
+        return Err("the logo embeds a WebP image, which the PDF cannot show".to_owned());
+    }
+    decode_raster(format, data)
+        .map_err(|error| format!("the logo embeds an image that is not readable: {error}"))
+}
+
+/// Pixels svg2pdf rasterizes to export the filters of a group and of all
+/// it holds: each filtered region in its parent's units, scaled up.
+fn filter_pixels(group: &usvg::Group) -> f64 {
+    let mut pixels = 0.0;
+    if !group.filters().is_empty()
+        && let Some(region) = group.layer_bounding_box().transform(group.transform())
+    {
+        pixels +=
+            f64::from(region.width()) * f64::from(region.height()) * FILTER_RASTER_SCALE.powi(2);
+    }
+    for node in group.children() {
+        if let usvg::Node::Group(child) = node {
+            pixels += filter_pixels(child);
+        }
+        // Clip paths, masks, patterns and nested SVG.
+        node.subroots(|root| pixels += filter_pixels(root));
+    }
+    pixels
 }
 
 /// Collects the problems of a template found without data.
