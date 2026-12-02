@@ -20,6 +20,7 @@ async fn main() -> Result<()> {
         )
         .init();
     let config = Config::load()?;
+    let base_path = config.server.base_path()?.to_owned();
 
     let engine = Arc::new(Engine::new(config.render.limits()));
     let registry = Arc::new(Registry::new(engine.clone(), config.templates.max_bytes)?);
@@ -61,8 +62,8 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&address)
         .await
         .map_err(|error| Error::internal(format!("cannot listen on {address}: {error}")))?;
-    tracing::info!(%address, "inspection report server is listening");
-    axum::serve(listener, router(state))
+    tracing::info!(%address, %base_path, "inspection report server is listening");
+    axum::serve(listener, router(state, &base_path))
         .with_graceful_shutdown(shutdown())
         .await
         .map_err(|error| Error::internal(format!("server failed: {error}")))

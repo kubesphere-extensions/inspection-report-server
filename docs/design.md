@@ -60,7 +60,7 @@ Nexus Console ──(BFF → apiserver，现有链路)──▶ Nexus 转发（�
 - 维护模板：内置模板、ConfigMap 中的自定义模板、校验、回退与平台默认模板。
 - 缓存与资源限制。
 
-报告服务不做授权：读数据以调用者 token 访问 Nexus 巡检 API，写模板以调用者身份访问 Kubernetes API，权限由下游判断。服务只以 ClusterIP 暴露，经 Nexus 转发访问。
+报告服务不做授权：读数据以调用者 token 访问 Nexus 巡检 API，写模板以调用者身份访问 Kubernetes API，权限由下游判断。服务只以 ClusterIP 暴露，以 `APIService` 注册到 Nexus（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）后经 Nexus 转发访问。Nexus 原样转发 `/kapis/{group}/{version}/...` 路径，不剥前缀，因此接口挂在 `server.base_path` 下，默认即该前缀。
 
 控制台只渲染 `ReportDocument`，不感知模板。
 
@@ -184,18 +184,18 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 ## 接口
 
-路径相对报告服务，Nexus 转发的外部前缀由后端确定。集群巡检的请求携带 `scope=cluster&tenant&region`，原样用于访问 Nexus 巡检 API。
+路径相对 `server.base_path`（默认 `/kapis/inspection-report.nexus.kubesphere.io/v1alpha1`），探针 `/healthz`、`/readyz` 在根路径。集群巡检的请求携带 `scope=cluster&tenant&region`，原样用于访问 Nexus 巡检 API。
 
-| 接口                                            | 用途                                                       | 分期   |
-| ----------------------------------------------- | ---------------------------------------------------------- | ------ |
-| `GET /api/v1/tasks/{task}/report?lang&template` | 按巡检任务的模板（或指定模板）返回 `ReportDocument`        | 第一期 |
-| `POST /api/v1/tasks/{task}/report/export`       | 请求体 `{ name, lang, template? }`，返回 `application/pdf` | 第一期 |
-| `GET /api/v1/templates`                         | 模板列表：名称、显示名、内置或自定义、默认、状态与错误     | 第一期 |
-| `GET /api/v1/templates/{name}`                  | 模板内容                                                   | 第一期 |
-| `POST /api/v1/previews`                         | 请求体 `{ template, task }`，用未保存的模板试算            | 第一期 |
-| `GET /api/v1/tasks/{task}/context`              | 记录的数据上下文，供模板作者对照字段                       | 第一期 |
-| `POST/PUT/DELETE /api/v1/templates[/{name}]`    | 校验后以调用者身份写入 ConfigMap                           | 第二期 |
-| `PUT /api/v1/default-template`                  | 设置平台默认模板                                           | 第二期 |
+| 接口                                     | 用途                                                       | 分期   |
+| ---------------------------------------- | ---------------------------------------------------------- | ------ |
+| `GET /tasks/{task}/report?lang&template` | 按巡检任务的模板（或指定模板）返回 `ReportDocument`        | 第一期 |
+| `POST /tasks/{task}/report/export`       | 请求体 `{ name, lang, template? }`，返回 `application/pdf` | 第一期 |
+| `GET /templates`                         | 模板列表：名称、显示名、内置或自定义、默认、状态与错误     | 第一期 |
+| `GET /templates/{name}`                  | 模板内容                                                   | 第一期 |
+| `POST /previews`                         | 请求体 `{ template, task }`，用未保存的模板试算            | 第一期 |
+| `GET /tasks/{task}/context`              | 记录的数据上下文，供模板作者对照字段                       | 第一期 |
+| `POST/PUT/DELETE /templates[/{name}]`    | 校验后以调用者身份写入 ConfigMap                           | 第二期 |
+| `PUT /default-template`                  | 设置平台默认模板                                           | 第二期 |
 
 - 报告类请求另接受 `tz`（如 `+08:00`，默认 UTC），用于报告中的时间。
 - 导出以 `name` 作为 PDF 的文件名与报告标题，与控制台原导出一致；模板的 `title` 只是默认名称。未结束的记录在读取结果前返回 409；没有任何集群的结果可读时（包括平台巡检的 global 集群失败）同样返回 409。部分集群失败时照常导出，由控制台据 `failedClusters` 先行确认。
@@ -266,9 +266,8 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 ## 待确认
 
-- Nexus 转发机制与外部路径前缀。
 - `type=json` 透传接口的最终路径与形状。
 - 巡检任务注解能否原样保存与透传。
 - 全局管理员写 ConfigMap 的权限（第二期）。
-- Nexus 对 `POST /api/v1/previews` 的授权。预览接受请求体中的完整模板，报告服务只以调用者身份读取记录，不检查模板管理权限；转发时应只允许可管理模板的用户（平台管理员）访问。
+- Nexus 对 `POST /previews` 的授权。预览接受请求体中的完整模板，报告服务只以调用者身份读取记录，不检查模板管理权限；转发时应只允许可管理模板的用户（平台管理员）访问。
 - 缓存假定能读取记录的调用者也能读取它全部集群的结果。若 Nexus 对逐集群结果另行授权，缓存键需加入调用者身份，或改为每次读取结果。

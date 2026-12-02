@@ -1,4 +1,4 @@
-//! HTTP API. Every `/api/v1` request carries the caller's `Authorization`,
+//! HTTP API, served under the configured base path. Every API request carries the caller's `Authorization`,
 //! which the server passes to the Nexus inspection API; the server itself
 //! does not authorize.
 
@@ -39,7 +39,10 @@ pub struct AppState {
 
 type Shared = Arc<AppState>;
 
-pub fn router(state: AppState) -> Router {
+/// Routes the API under `base_path`, such as
+/// `/kapis/inspection-report.nexus.kubesphere.io/v1alpha1`; the probes stay
+/// at the root.
+pub fn router(state: AppState, base_path: &str) -> Router {
     let api = Router::new()
         .route("/tasks/{task}/report", get(get_report))
         .route("/tasks/{task}/report/export", post(export_report))
@@ -51,7 +54,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))
-        .nest("/api/v1", api)
+        .nest(base_path, api)
         .layer(TraceLayer::new_for_http())
         .with_state(Arc::new(state))
 }

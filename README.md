@@ -35,21 +35,21 @@ APP_TEMPLATES__DIR=./examples/templates APP_NEXUS__URL=http://localhost:9090 car
 
 ## 接口
 
-所有 `/api/v1` 请求必须带 `Authorization`，报告服务以调用者身份访问 Nexus 巡检 API，自身不做授权。报告类请求接受 `scope=platform|cluster`（集群巡检另需 `tenant`、`region`）、`lang`、`tz` 与可选的 `template`。
+接口挂在 `server.base_path` 下，默认 `/kapis/inspection-report.nexus.kubesphere.io/v1alpha1`，与注册到 Nexus 的 `APIService` 的 group/version 一致（Nexus 原样转发 `/kapis/{group}/{version}/...` 路径）。下表省略该前缀。所有 API 请求必须带 `Authorization`，报告服务以调用者身份访问 Nexus 巡检 API，自身不做授权。报告类请求接受 `scope=platform|cluster`（集群巡检另需 `tenant`、`region`）、`lang`、`tz` 与可选的 `template`。
 
-| 接口                                      | 用途                                                            |
-| ----------------------------------------- | --------------------------------------------------------------- |
-| `GET /api/v1/tasks/{task}/report`         | 报告文档 `ReportDocument`                                       |
-| `POST /api/v1/tasks/{task}/report/export` | 请求体 `{ name, lang?, template? }`，返回以 `name` 为标题的 PDF |
-| `GET /api/v1/tasks/{task}/context`        | 记录的数据上下文                                                |
-| `GET /api/v1/templates`                   | 模板列表与状态                                                  |
-| `GET /api/v1/templates/{name}`            | 模板内容                                                        |
-| `POST /api/v1/previews`                   | 请求体 `{ template, task, lang? }`，用未保存的模板试算          |
-| `GET /healthz`、`GET /readyz`             | 存活与就绪（模板加载完成后就绪）                                |
+| 接口                               | 用途                                                            |
+| ---------------------------------- | --------------------------------------------------------------- |
+| `GET /tasks/{task}/report`         | 报告文档 `ReportDocument`                                       |
+| `POST /tasks/{task}/report/export` | 请求体 `{ name, lang?, template? }`，返回以 `name` 为标题的 PDF |
+| `GET /tasks/{task}/context`        | 记录的数据上下文                                                |
+| `GET /templates`                   | 模板列表与状态                                                  |
+| `GET /templates/{name}`            | 模板内容                                                        |
+| `POST /previews`                   | 请求体 `{ template, task, lang? }`，用未保存的模板试算          |
+| `GET /healthz`、`GET /readyz`      | 存活与就绪（模板加载完成后就绪），在根路径、不带前缀            |
 
 ## 部署要点
 
-- 服务只以 ClusterIP 暴露，经 Nexus 转发访问；`Authorization` 只检查存在性，由上游认证。
+- 服务只以 ClusterIP 暴露，经 Nexus 转发访问：注册 `APIService`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）。服务只提供 HTTP，须用 `spec.url` 指向 `http://<service>.<namespace>.svc:8080`，并在服务就绪后把 `status.state` 置为 `Available`；`Authorization` 只检查存在性，由上游认证。
 - 服务账号需要在模板所在命名空间 `get`、`list`、`watch` ConfigMap。
 - 镜像 `hub.kubesphere.com.cn/kubesphere/inspection-report-server`，支持 amd64 与 arm64；推送 main 时发布 `main`、`sha-<short>`，推送 `v*` tag 时发布 `<version>`、`<major>.<minor>`、`latest`。
 - 默认镜像基于 `gcr.io/distroless/cc-debian13:nonroot`，没有 shell；排查问题时改用同版本加 `-debug` 后缀的镜像（如 `1.2.3-debug`），基于 `debian:trixie-slim`，二进制和字体相同。两者都以 UID 65532 运行。
