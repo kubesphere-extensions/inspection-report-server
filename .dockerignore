@@ -1,3 +1,6 @@
 target
 .git
+.github
 config.yaml
+Dockerfile
+.dockerignore
