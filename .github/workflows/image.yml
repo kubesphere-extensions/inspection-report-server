@@ -28,8 +28,6 @@ jobs:
     # Native runners per architecture; compiling Rust under QEMU is too slow.
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-    env:
-      IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
     strategy:
       fail-fast: false
       matrix:
@@ -64,7 +62,7 @@ jobs:
           context: .
           target: production
           platforms: ${{ matrix.platform }}
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
           cache-from: type=gha,scope=image-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
 
@@ -75,7 +73,7 @@ jobs:
           context: .
           target: debug
           platforms: ${{ matrix.platform }}
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
           cache-from: type=gha,scope=image-${{ matrix.arch }}
 
       - name: Export digests
@@ -103,8 +101,6 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
     strategy:
       matrix:
         include:
@@ -137,7 +133,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ${{ env.IMAGE }}
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           flavor: |
             suffix=${{ matrix.suffix }},onlatest=true
           tags: |
@@ -161,9 +157,10 @@ jobs:
             exit 1
           fi
           # One digest per architecture the build matrix produced.
+          image="${REGISTRY}/${IMAGE_NAME}"
           sources=()
           for digest in "digests/${VARIANT}"-*; do
-            if [ -f "$digest" ]; then sources+=("${IMAGE}@$(cat "$digest")"); fi
+            if [ -f "$digest" ]; then sources+=("${image}@$(cat "$digest")"); fi
           done
           if [ "${#sources[@]}" -eq 0 ]; then
             echo "no ${VARIANT} digests found" >&2
@@ -174,4 +171,4 @@ jobs:
       - name: Inspect image
         env:
           VERSION: ${{ steps.meta.outputs.version }}
-        run: docker buildx imagetools inspect "${IMAGE}:${VERSION}"
+        run: docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:${VERSION}"
