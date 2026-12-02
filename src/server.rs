@@ -176,13 +176,16 @@ async fn render(
     }
 }
 
-async fn report(state: &AppState, body: &ReportBody) -> Result<ReportDocument> {
+/// The report of `context` with the template `template` names.
+async fn report(
+    state: &AppState,
+    template: Option<&str>,
+    context: DataContext,
+) -> Result<ReportDocument> {
     let Selection {
         template,
         reference,
-        ..
-    } = state.registry.select(body.template.as_deref())?;
-    let context = data_context(&body.record, &body.options)?;
+    } = state.registry.select(template)?;
     render(state, template, reference, context).await
 }
 
@@ -190,7 +193,10 @@ async fn create_report(
     State(state): State<Shared>,
     JsonBody(body): JsonBody<ReportBody>,
 ) -> Result<Json<ReportDocument>> {
-    Ok(Json(report(&state, &body).await?))
+    let context = data_context(&body.record, &body.options)?;
+    Ok(Json(
+        report(&state, body.template.as_deref(), context).await?,
+    ))
 }
 
 async fn export_report(
@@ -203,16 +209,26 @@ async fn export_report(
             "the report name must have 1 to 200 characters",
         ));
     }
-    let record = &body.report.record;
+    let ReportBody {
+        record,
+        options,
+        template,
+    } = &body.report;
     let task = record.task.metadata.name.clone();
     if !record.task.is_finished() {
         return Err(Error::NotFinished { name: task });
     }
-    // An empty PDF helps no one; a page report still shows the failures.
-    if !record.results.iter().any(|result| result.error.is_none()) {
+    // Judge clusters as the report does, so the page and the PDF agree. An
+    // empty PDF helps no one; a page report still shows the failures.
+    let context = data_context(record, options)?;
+    if context
+        .clusters
+        .iter()
+        .all(|cluster| cluster.error.is_some())
+    {
         return Err(Error::NothingToExport { name: task });
     }
-    let document = report(&state, &body.report).await?;
+    let document = report(&state, template.as_deref(), context).await?;
     let renderer = state.pdf.clone();
     let pdf_name = name.clone();
     let has_errors = document.blocks.iter().any(|block| block.has_error());

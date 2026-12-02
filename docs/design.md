@@ -196,11 +196,11 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 | `POST/PUT/DELETE /templates[/{name}]` | 模板                                                      | 校验后写入 ConfigMap                                   | 第二期 |
 | `PUT /default-template`               | 模板名                                                    | 设置平台默认模板                                       | 第二期 |
 
-- `task`、`plan`、`results` 是控制台从 Nexus 巡检 API 读到的原样数据：`GET tasks/{name}` 的记录、`GET plans/{plan}` 的巡检任务（可省略）、`GET tasks/{name}/report?type=json` 的 `items`。不认识的字段忽略。
+- `task`、`results` 必填（没有集群结果时显式传 `[]`），`plan` 可省略。三者是控制台从 Nexus 巡检 API 读到的原样数据：`GET tasks/{name}` 的记录、`GET plans/{plan}` 的巡检任务、`GET tasks/{name}/report?type=json` 的 `items`。不认识的字段忽略。
 - `scope` 为 `platform`（默认）或 `cluster`，只决定数据上下文的 `scope`。
 - `lang` 默认 `zh`；`tz` 如 `+08:00`，默认 UTC，用于报告中的时间。
 - 请求体不超过 `server.max_body_bytes`（默认 32 MiB），超出返回 413。
-- 导出以 `name` 作为 PDF 的文件名与报告标题，与控制台原导出一致；模板的 `title` 只是默认名称。`task.status.phase` 不是 `Succeeded` 或 `Failed` 时返回 409；`results` 中没有任何不带 `error` 的集群时（包括平台巡检的 global 集群失败）同样返回 409。部分集群失败时照常导出，由控制台据 `failedClusters` 先行确认。
+- 导出以 `name` 作为 PDF 的文件名与报告标题，与控制台原导出一致；模板的 `title` 只是默认名称。`task.status.phase` 不是 `Succeeded` 或 `Failed` 时返回 409；没有任何集群有可用结果时同样返回 409。集群是否可用与报告的 `failedClusters` 口径一致：带非空 `error` 或没有 `result` 的集群不可用（包括平台巡检的 global 集群失败）。部分集群失败时照常导出，由控制台据 `failedClusters` 先行确认。
 - 导出的 PDF 含出错积木时，响应带 `x-report-has-errors: true`。
 - 失败时返回带 `message` 的 JSON，包括无法解析的请求体；模板不合法时另带 `issues`（位置与原因）。
 

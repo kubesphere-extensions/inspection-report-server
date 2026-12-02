@@ -64,7 +64,8 @@ impl TemplateEntry {
         }
     }
 
-    /// Version of the template that renders, for caching.
+    /// Version of the template that renders, which stays the last one that
+    /// loaded while a newer version fails.
     pub fn loaded_version(&self) -> Option<&str> {
         self.loaded.as_ref().map(|(_, version)| version.as_str())
     }
@@ -106,7 +107,6 @@ impl CustomSource {
 pub struct Selection {
     pub template: Arc<ReportTemplate>,
     pub reference: TemplateRef,
-    pub version: String,
 }
 
 pub struct Registry {
@@ -297,11 +297,13 @@ impl Registry {
 }
 
 fn selection(entry: TemplateEntry) -> Selection {
-    let (template, version) = entry.loaded.clone().expect("selected templates are loaded");
+    let template = entry
+        .template()
+        .cloned()
+        .expect("selected templates are loaded");
     Selection {
         template,
         reference: entry.reference(),
-        version,
     }
 }
 
@@ -416,9 +418,10 @@ mod tests {
                 Err(Error::TemplateNotFound { .. })
             ));
         }
-        let mine = registry.select(Some("mine")).unwrap();
-        assert_eq!(mine.reference.name, "mine");
-        assert_eq!(mine.version, "1");
+        assert_eq!(
+            registry.select(Some("mine")).unwrap().reference.name,
+            "mine"
+        );
         assert_eq!(registry.select(None).unwrap().reference.name, "generic");
     }
 }

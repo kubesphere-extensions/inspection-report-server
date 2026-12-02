@@ -213,6 +213,10 @@ async fn rejects_bad_requests_with_json_errors() {
         with(record("t", "Succeeded"), json!({ "tz": "Mars" })),
         with(record("t", "Succeeded"), json!({ "scope": "bogus" })),
         json!({ "results": [] }),
+        // `results` is required, so the upstream `items` is not mistaken
+        // for a record without clusters.
+        json!({ "task": record("t", "Succeeded")["task"] }),
+        json!({ "task": record("t", "Succeeded")["task"], "items": [] }),
     ] {
         let (status, response, _) = call(&app, "POST", &api("/reports"), Some(body.clone())).await;
         assert!(status.is_client_error(), "{body}: {status}");
@@ -299,8 +303,10 @@ async fn exports_finished_records_as_pdf() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
+    // Clusters count as the report counts them: no result is a failure.
     for results in [
         json!([ { "cluster": "host", "error": "unreachable" } ]),
+        json!([ { "cluster": "host" } ]),
         json!([]),
     ] {
         let mut down = record("down", "Succeeded");
@@ -320,6 +326,22 @@ async fn exports_finished_records_as_pdf() {
                 .contains("no cluster")
         );
     }
+
+    // An empty error is no error, as in the report.
+    let mut blank = record("done", "Succeeded");
+    blank["results"][0]["error"] = json!("");
+    let (status, body, _) = call(&app, "POST", &api("/reports"), Some(blank.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_of(&body)["failedClusters"], json!([]));
+    let (status, body, _) = call(
+        &app,
+        "POST",
+        &api("/reports/export"),
+        Some(export(blank, "x")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.starts_with(b"%PDF"));
 
     let (status, _, _) = call(
         &app,

@@ -84,7 +84,6 @@ fn render(name: &str, scope: Scope) -> ReportDocument {
         },
         spec: Some(TaskSpec {
             plan: Some("plan-1".into()),
-            ..Default::default()
         }),
         status: Some(TaskStatus {
             phase: Some("Succeeded".into()),

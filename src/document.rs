@@ -24,7 +24,7 @@ pub struct ReportDocument {
     /// Clusters whose results could not be read; the console confirms an
     /// export that leaves them out.
     pub failed_clusters: Vec<String>,
-    /// Messages for the reader, such as a template that fell back to the default.
+    /// Messages for the reader, such as a render that ran out of time.
     pub notices: Vec<Notice>,
     pub template: TemplateRef,
     /// Layout parameters of the PDF; the page ignores them.

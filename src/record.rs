@@ -25,13 +25,7 @@ pub enum Scope {
 pub struct ObjectMeta {
     pub name: String,
     #[serde(default)]
-    pub uid: Option<String>,
-    #[serde(default)]
-    pub resource_version: Option<String>,
-    #[serde(default)]
     pub labels: BTreeMap<String, String>,
-    #[serde(default)]
-    pub annotations: BTreeMap<String, String>,
 }
 
 /// An inspection record (KubeEye `InspectTask`). Fields the server does not
@@ -50,8 +44,6 @@ pub struct TaskDto {
 pub struct TaskSpec {
     #[serde(default)]
     pub plan: Option<String>,
-    #[serde(default)]
-    pub rule_names: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
@@ -135,8 +127,8 @@ pub struct RecordInput {
     #[serde(default)]
     pub plan: Option<PlanDto>,
     /// The results of its clusters (`GET .../tasks/{task}/report?type=json`,
-    /// the `items`).
-    #[serde(default)]
+    /// the `items`). Required, so that a missing or misnamed field is not
+    /// taken for a record without clusters; `[]` means none.
     pub results: Vec<ClusterResultDto>,
     /// Whether this is a platform or a cluster inspection.
     #[serde(default)]
@@ -159,12 +151,21 @@ mod tests {
         let input: RecordInput = serde_json::from_value(serde_json::json!({
             "task": {
                 "apiVersion": "kubeeye.kubesphere.io/v1alpha2",
-                "metadata": { "name": "t", "labels": { PLAN_NAME_LABEL: "p" } }
-            }
+                "metadata": { "name": "t", "uid": "u", "labels": { PLAN_NAME_LABEL: "p" } },
+                // KubeEye lists rules as objects; unread fields are ignored.
+                "spec": { "ruleNames": [ { "name": "rules-a", "nodeName": "n1" } ] }
+            },
+            "results": []
         }))
         .unwrap();
         assert_eq!(input.task.plan_name(), "p");
         assert_eq!(input.scope, Scope::Platform);
         assert!(input.results.is_empty());
+
+        let missing = serde_json::from_value::<RecordInput>(serde_json::json!({
+            "task": { "metadata": { "name": "t" } },
+            "items": []
+        }));
+        assert!(missing.unwrap_err().to_string().contains("results"));
     }
 }

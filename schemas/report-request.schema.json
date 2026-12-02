@@ -32,13 +32,6 @@
     },
     "ObjectMeta": {
       "properties": {
-        "annotations": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {},
-          "type": "object"
-        },
         "labels": {
           "additionalProperties": {
             "type": "string"
@@ -48,20 +41,6 @@
         },
         "name": {
           "type": "string"
-        },
-        "resourceVersion": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "uid": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
         }
       },
       "required": [
@@ -133,16 +112,6 @@
             "string",
             "null"
           ]
-        },
-        "ruleNames": {
-          "default": null,
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
         }
       },
       "type": "object"
@@ -197,8 +166,7 @@
       "description": "Its inspection task (`GET .../plans/{plan}`), when there is one."
     },
     "results": {
-      "default": [],
-      "description": "The results of its clusters (`GET .../tasks/{task}/report?type=json`,\nthe `items`).",
+      "description": "The results of its clusters (`GET .../tasks/{task}/report?type=json`,\nthe `items`). Required, so that a missing or misnamed field is not\ntaken for a record without clusters; `[]` means none.",
       "items": {
         "$ref": "#/$defs/ClusterResultDto"
       },
@@ -229,7 +197,8 @@
     }
   },
   "required": [
-    "task"
+    "task",
+    "results"
   ],
   "title": "ReportBody",
   "type": "object"

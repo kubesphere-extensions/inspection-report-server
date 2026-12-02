@@ -473,7 +473,6 @@ mod tests {
             },
             spec: Some(TaskSpec {
                 plan: Some("plan-1".into()),
-                ..Default::default()
             }),
             status: Some(TaskStatus {
                 phase: Some("Succeeded".into()),
