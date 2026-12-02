@@ -760,6 +760,14 @@ fn checks_the_images_an_svg_logo_embeds() {
     // The same PNG as text, which usvg tells by its bytes.
     assert_eq!(check(embedded_image("text/plain", PNG_1X1)), Ok(()));
 
+    // krilla shows WebP too.
+    let mut webp = Vec::new();
+    image::RgbaImage::new(1, 1)
+        .write_to(&mut Cursor::new(&mut webp), image::ImageFormat::WebP)
+        .unwrap();
+    assert_eq!(check(embedded_image("image/webp", &encode(&webp))), Ok(()));
+    assert_eq!(check(embedded_image("text/plain", &encode(&webp))), Ok(()));
+
     let png = base64::engine::general_purpose::STANDARD
         .decode(PNG_1X1)
         .unwrap();
@@ -787,16 +795,28 @@ fn bounds_the_pixels_an_svg_logo_takes_to_export() {
     );
     let error = check(filtered_region(10_000)).unwrap_err();
     assert!(error.contains("pixels"), "{error}");
-    let error = check(format!(
-        r#"<g transform="scale(0.001)">{}</g>"#,
-        filtered_region(10_000)
-    ))
-    .unwrap_err();
+    // The logo shows 10 units as 36pt, which krilla rasterizes at four
+    // times: a region scaled down to show as small is cheap.
+    assert_eq!(
+        check(format!(
+            r#"<g transform="scale(0.001)">{}</g>"#,
+            filtered_region(10_000)
+        )),
+        Ok(())
+    );
+
+    // resvg rasterizes the filters nested in a filtered group at the scale
+    // krilla chose, on top of the group's.
+    let nested = format!(
+        r#"<filter id="g" filterUnits="userSpaceOnUse" x="0" y="0" width="280" height="280"><feFlood flood-color="blue"/></filter><g filter="url(#g)">{}</g>"#,
+        filtered_region(280)
+    );
+    let error = check(nested).unwrap_err();
     assert!(error.contains("pixels"), "{error}");
 
-    // Images and filters share the budget: 2700² × 1.5² is within it, a
-    // 1000 by 1000 image more is not.
-    assert_eq!(check(filtered_region(2700)), Ok(()));
+    // Images and filters share the budget: 280 units rasterize to 4032²
+    // pixels, within it; a 1000 by 1000 image more is not.
+    assert_eq!(check(filtered_region(280)), Ok(()));
     let mut png = Vec::new();
     image::GrayImage::new(1000, 1000)
         .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
@@ -806,6 +826,82 @@ fn bounds_the_pixels_an_svg_logo_takes_to_export() {
         base64::engine::general_purpose::STANDARD.encode(png)
     };
     assert_eq!(check(embedded_image("image/png", &png)), Ok(()));
-    let error = check(filtered_region(2700) + &embedded_image("image/png", &png)).unwrap_err();
+    let error = check(filtered_region(280) + &embedded_image("image/png", &png)).unwrap_err();
     assert!(error.contains("pixels"), "{error}");
+}
+
+#[test]
+fn counts_filters_in_masks_however_deep_they_nest() {
+    // A 10 unit filtered region shows as 36pt and rasterizes to 144² pixels.
+    // Within it, the third mask of a chain holds a 100 unit region, which
+    // resvg would draw at 1440² pixels but bounds to 25 times the canvas.
+    let svg = svg_logo(&format!(
+        r#"<filter id="o" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><feFlood flood-color="blue"/></filter><mask id="m3">{}</mask><mask id="m2" mask="url(#m3)"><rect width="10" height="10" fill="white"/></mask><mask id="m1" mask="url(#m2)"><rect width="10" height="10" fill="white"/></mask><g filter="url(#o)"><g mask="url(#m1)"><rect width="10" height="10"/></g></g>"#,
+        filtered_region(100)
+    ));
+    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+    let shown = crate::pdf::LOGO_HEIGHT / 10.0;
+    let canvas = 144.0 * 144.0;
+    assert_eq!(
+        filter_pixels(tree.root(), usvg::Transform::from_scale(shown, shown)),
+        canvas + RESVG_LAYER_AREA * canvas
+    );
+}
+
+/// The width and height of each image a PDF holds, as its dictionaries
+/// state them.
+fn pdf_image_sizes(pdf: &[u8]) -> Vec<(u64, u64)> {
+    let text = String::from_utf8_lossy(pdf);
+    let number = |text: &str| -> u64 {
+        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().unwrap()
+    };
+    let mut sizes: Vec<_> = text
+        .split("/Width ")
+        .skip(1)
+        .map(|rest| (number(rest), number(rest.split("/Height ").nth(1).unwrap())))
+        .collect();
+    sizes.dedup();
+    sizes
+}
+
+#[test]
+fn bounds_filters_by_what_export_rasterizes() {
+    use base64::Engine as _;
+    let renderer = crate::pdf::PdfRenderer::new(&[], 1 << 20);
+    let shown = crate::pdf::LOGO_HEIGHT / 10.0;
+    for body in [
+        filtered_region(100),
+        // Shown smaller, rasterized smaller.
+        format!(r#"<g transform="scale(0.001)">{}</g>"#, filtered_region(10_000)),
+        // At most 5000 pixels a side.
+        r#"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="10000" height="10"><feFlood flood-color="red"/></filter><g filter="url(#f)"><rect width="10" height="10"/></g>"#.to_owned(),
+        // Isolated groups, masks and patterns draw into streams of their
+        // own, which do not know how small the logo shows.
+        format!(r#"<g transform="scale(0.1)"><g opacity="0.5">{}</g></g>"#, filtered_region(100)),
+        format!(
+            r#"<mask id="m"><g transform="scale(0.1)">{}</g></mask><g mask="url(#m)"><rect width="10" height="10"/></g>"#,
+            filtered_region(100)
+        ),
+        format!(
+            r#"<pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse">{}</pattern><rect width="10" height="10" fill="url(#p)"/>"#,
+            filtered_region(100)
+        ),
+        r#"<filter id="s"><feGaussianBlur stdDeviation="1"/></filter><g filter="url(#s)"><rect width="10" height="10"/></g>"#.to_owned(),
+    ] {
+        let svg = svg_logo(&body);
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+        let estimate = filter_pixels(tree.root(), usvg::Transform::from_scale(shown, shown));
+        let mut document = crate::pdf::tests::sample_document();
+        document.pdf.cover = true;
+        document.pdf.logo = Some(format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&svg)
+        ));
+        let pdf = renderer.render(&document, "report").unwrap();
+        let sizes = pdf_image_sizes(&pdf);
+        assert_eq!(sizes.len(), 1, "{body}: {sizes:?}");
+        let (width, height) = sizes[0];
+        assert_eq!(estimate, (width * height) as f64, "{body}: {width}x{height}");
+    }
 }

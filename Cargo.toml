@@ -11,7 +11,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["std", "clo
 figment = { version = "0.10.19", features = ["env", "yaml"] }
 futures = "0.3.34"
 # The versions Typst uses, to check logos without Typst's process-wide memo.
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 k8s-openapi = { version = "0.29.0", features = ["latest"] }
 kube = { version = "5.2.0", default-features = false, features = ["client", "runtime", "rustls-tls"] }
 lru = "0.19.2"
@@ -27,11 +27,12 @@ tokio = { version = "1.54.1", features = ["full"] }
 tower-http = { version = "0.7.1", features = ["trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-typst = "=0.13.1"
-typst-as-lib = "=0.14.3"
-typst-assets = { version = "=0.13.1", features = ["fonts"] }
-typst-pdf = "=0.13.1"
-usvg = { version = "0.43.0", default-features = false }
+typst = "=0.15.1"
+typst-as-lib = "=0.18.0"
+typst-assets = { version = "=0.15.1", features = ["fonts"] }
+typst-layout = "=0.15.1"
+typst-pdf = "=0.15.1"
+usvg = { version = "0.47.0", default-features = false }
 
 [dev-dependencies]
 http = "1.5.0"

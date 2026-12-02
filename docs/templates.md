@@ -125,7 +125,7 @@ Prometheus 样本：`labels`、`value`（数值，无法解析时为空）、`ra
 
 ## PDF
 
-`pdf` 的字段：`paper`（Typst 纸张名，默认 `a4`）、`primaryColor`（`#rrggbb`，用于标题）、`organization`、`header`、`footer`（文本字段）、`logo`（base64 的 PNG、JPEG 或 SVG data URI，默认上限 512 KiB）、`cover`（封面）、`toc`（目录）、`font`（字体族名，如 `Noto Sans CJK SC`）。`paper` 必须是 Typst 支持的纸张名（不区分大小写），`logo` 必须能按声明的格式解码，否则模板无法保存：PNG 与 JPEG 的宽高不超过 4096 像素。SVG 必须是未压缩的文本，引用的外部文件不会读取；内嵌的 PNG、JPEG、GIF 同样要能解码且宽高不超过 4096 像素，不能内嵌压缩的 SVG 或 WebP。导出时带滤镜的分组会按 1.5 倍栅格化，内嵌图片的像素与滤镜栅格化的像素合计不超过 4096 × 4096。`font` 只能使用镜像中已有的字体，排在内置字体之前，缺字时由内置字体补足。
+`pdf` 的字段：`paper`（Typst 纸张名，默认 `a4`）、`primaryColor`（`#rrggbb`，用于标题）、`organization`、`header`、`footer`（文本字段）、`logo`（base64 的 PNG、JPEG 或 SVG data URI，默认上限 512 KiB）、`cover`（封面）、`toc`（目录）、`font`（字体族名，如 `Noto Sans CJK SC`）。`paper` 必须是 Typst 支持的纸张名（不区分大小写），`logo` 必须能按声明的格式解码，否则模板无法保存：PNG 与 JPEG 的宽高不超过 4096 像素。SVG 必须是未压缩的文本，引用的外部文件不会读取；内嵌的 PNG、JPEG、GIF、WebP 同样要能解码且宽高不超过 4096 像素，不能内嵌压缩的 SVG。导出时带滤镜的分组会栅格化：logo 在封面上高 36pt（页眉中 18pt），滤镜区域按显示大小的 4 倍栅格化，每边最多 5000 像素；内嵌图片的像素与滤镜栅格化的像素合计不超过 4096 × 4096。滤镜区域远大于 logo 本身时（例如 `filterUnits="userSpaceOnUse"` 设了很大的范围）容易超出上限。`font` 只能使用镜像中已有的字体，排在内置字体之前，缺字时由内置字体补足。
 
 ## 限制
 
