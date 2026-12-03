@@ -2,7 +2,7 @@
 
 > 本仓库的整体设计。Nexus Console 侧的契约与分期见其[巡检服务规格](https://github.com/kubesphere/kubesphere-nexus-console/blob/main/docs/specs/inspection-service.md)与[实施计划](https://github.com/kubesphere/kubesphere-nexus-console/blob/main/docs/plans/inspection-service.md)。
 
-状态：第一期的报告服务已实现（求值引擎、数据规范化、内置 `generic` 与随部署清单下发的 `customized` 模板、JSON Schema、PDF、ConfigMap watch、限制、报告与预览接口），已以 `APIService` 注册到 Nexus；第二期的模板写接口已实现，默认模板接口未实现；控制台尚未改为提交记录数据，`generic` 与 `customized` 尚未用真实巡检记录核对。模板的写法见[报告模板编写指南](./templates.md)。
+状态：第一期的报告服务已实现（求值引擎、数据规范化、内置 `generic` 与随部署清单下发的 `customized` 模板、JSON Schema、PDF、ConfigMap watch、限制、报告与预览接口），已以 `APIService` 注册到 Nexus；第二期的模板写接口与默认模板接口已实现；控制台尚未改为提交记录数据，`generic` 与 `customized` 尚未用真实巡检记录核对。模板的写法见[报告模板编写指南](./templates.md)。
 
 ## 背景
 
@@ -197,7 +197,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 | `POST /templates`                     | `{ name, source }`                                        | 校验后新建自定义模板（ConfigMap），201；未生效时 202   | 第二期 |
 | `PUT /templates/{name}`               | `{ source, version? }`                                    | 校验后更新，`version` 过期时 409；未生效时 202         | 第二期 |
 | `DELETE /templates/{name}`            | -                                                         | 删除自定义模板，204；未生效时 202                      | 第二期 |
-| `PUT /default-template`               | 模板名                                                    | 设置平台默认模板                                       | 第二期 |
+| `PUT /default-template`               | `{ name }`                                                | 设置平台默认模板，204；未生效时 202                    | 第二期 |
 
 - `task`、`results` 必填（没有集群结果时显式传 `[]`），`plan` 可省略。三者是控制台从 Nexus 巡检 API 读到的原样数据：`GET tasks/{name}` 的记录、`GET plans/{plan}` 的巡检任务、`GET tasks/{name}/report?type=json` 的 `items`。不认识的字段忽略；`results[].result` 只接受对象或 `null`，类型不符（如多序列化一次成为字符串）时返回 422。
 - `scope` 为 `platform`（默认）或 `cluster`，只决定数据上下文的 `scope`。
@@ -207,6 +207,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 - 导出的 PDF 含出错积木时，响应带 `x-report-has-errors: true`。
 - 失败时返回带 `message` 的 JSON，包括无法解析的请求体；模板不合法时另带 `issues`（位置与原因）。
 - 模板写接口：报告服务以自身服务账号写 ConfigMap，谁能调用由 Nexus 入口鉴权决定，报告服务不转发调用者身份。因此报告服务只能由 Nexus 访问：部署清单带 NetworkPolicy，只放行 `kubesphere-nexus-system` 中 `app: ks-nexus-apiserver` 的 Pod，防止其他工作负载绕过 Nexus 借用服务账号。新建的 ConfigMap 只带模板标签；更新只替换 `data["template.yaml"]`，保留其他标签，始终以读取时的资源版本作前置条件提交，防止覆盖并发的标签变更；请求带 `version` 且与读取的版本不同（包括空字符串）时直接返回 409。删除以读取时的资源版本和 UID 作前置条件。接口只操作带模板标签的 ConfigMap，正在删除（带 `deletionTimestamp`，如有 finalizer）的 ConfigMap 视为不存在，watch 与重新列举也不再加载它。内存中的模板表只由 watch 按 Kubernetes 的变更顺序更新，写接口不直接修改它：写入成功后等待 watch 送达本次写入再返回：新建、更新按资源版本（模板表当前即为该版本也算送达，无变更的保存不产生事件），删除按被删除时的资源版本——删除以它为前置条件，而移除标签再加回等其他移除发生在别的版本。因此响应之后的请求看到的是本次写入或更晚的变更，迟到的响应也不会把模板表退回旧版本、删掉重建的模板或恢复已删除的模板。watch 与重新列举按 UID 区分同名的新旧 ConfigMap：同名重建视为旧对象已删除，新对象不沿用旧对象最后可用的版本。watch 超过 5 秒仍未送达时返回 202，表示写入已保存但尚未生效。`PUT`、`DELETE` 的模板名不是合法 ConfigMap 名称时返回 404。内置模板名不可新建、更新或删除（409）；以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
+- 默认模板接口：指定的模板须在模板表中且能渲染（带标签但无法加载的模板不会被选为默认，设置它没有意义），否则返回 404。先以读取时的资源版本作前置条件，用 merge patch 给它加默认模板标签，再列出其他带该标签的模板 ConfigMap 并逐个用 merge patch 去掉该标签（只改这一个标签，不需要前置条件；期间被删除的忽略）。先加后去：中途失败时指定的模板已带标签，重试即可完成。指定 `generic` 时只去标签。同一进程内的设置串行执行，避免两次设置互相去掉对方的标签。随后等待 watch 送达每个被修改的模板的新版本，全部送达返回 204，任一超时返回 202。服务账号因此需要 ConfigMap 的 `patch` 权限。
 
 ## 模板选择
 
@@ -218,7 +219,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 ### Nexus 后端
 
-- 以 `APIService` 转发报告服务，入口鉴权决定谁能调用报告、预览与模板接口。清单见 `deploy/`：入口 `GlobalRole` 为所有已登录用户放行 `reports`（`create`）与 `templates`（`get`、`list`）；预览、数据上下文与第二期的模板写接口只对拥有相应权限的角色（如 `global-admin`）开放。
+- 以 `APIService` 转发报告服务，入口鉴权决定谁能调用报告、预览与模板接口。清单见 `deploy/`：入口 `GlobalRole` 为所有已登录用户放行 `reports`（`create`）与 `templates`（`get`、`list`）；预览、数据上下文与第二期的模板写接口、默认模板接口（`default-template` 的 `update`）只对拥有相应权限的角色（如 `global-admin`）开放。
 - 提供每个集群原始 `InspectResult` 的透传，暂定 `GET tasks/{name}/report?type=json` 返回 `{ items: [{ cluster, provider?, result?, error? }] }`。KubeEye 只有单条读取支持 `type=json`，后端按记录的集群逐个读取。
 - 若控制台以巡检任务注解记录所选模板，巡检任务的创建与编辑接口需保存并返回该注解。
 
@@ -275,4 +276,4 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 ## 待确认
 
 - `type=json` 透传接口的最终路径与形状。
-- 由哪些平台角色访问预览、数据上下文与模板写接口（第二期模板菜单）。目前只有 `global-admin` 可以访问；预览会渲染调用者提交的任意模板，报告服务不检查模板管理权限，应只开放给可管理模板的用户。
+- 由哪些平台角色访问预览、数据上下文、模板写接口与默认模板接口（第二期模板菜单）。目前只有 `global-admin` 可以访问；预览会渲染调用者提交的任意模板，报告服务不检查模板管理权限，应只开放给可管理模板的用户。

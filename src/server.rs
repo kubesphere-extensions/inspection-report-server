@@ -11,7 +11,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -25,7 +25,7 @@ use crate::{
     pdf::PdfRenderer,
     record::RecordInput,
     template::{
-        ReportTemplate, is_builtin_name,
+        FALLBACK_TEMPLATE, ReportTemplate, is_builtin_name,
         registry::{Change, CustomSource, Registry, Selection, TemplateEntry},
         store::{TemplateStore, is_valid_name},
     },
@@ -60,6 +60,7 @@ pub fn router(state: AppState, base_path: &str, max_body_bytes: usize) -> Router
                 .put(update_template)
                 .delete(delete_template),
         )
+        .route("/default-template", put(set_default_template))
         .layer(DefaultBodyLimit::max(max_body_bytes));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -164,6 +165,16 @@ pub struct UpdateTemplateBody {
     /// the update fails with 409 if the template has changed since. Unset
     /// overwrites whatever is stored.
     pub version: Option<String>,
+}
+
+/// Body of `PUT /default-template`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultTemplateBody {
+    /// The template reports use when they name none: a custom template that
+    /// loads, or the built-in `generic`, which takes the default label off
+    /// every custom template.
+    pub name: String,
 }
 
 /// The data context of a record, with the language and time zone checked.
@@ -543,6 +554,44 @@ async fn delete_template(
     let version = store.delete(name.clone()).await?;
     let change = Change::Deleted { name, version };
     Ok(delivered(&state, change, StatusCode::NO_CONTENT).await)
+}
+
+/// Makes a template the platform default: the only custom template with
+/// the default label, or, for the built-in fallback, none. Reports that
+/// name no template use it as soon as this returns.
+async fn set_default_template(
+    State(state): State<Shared>,
+    JsonBody(body): JsonBody<DefaultTemplateBody>,
+) -> Result<StatusCode> {
+    let store = store(&state)?;
+    let DefaultTemplateBody { name } = body;
+    let name = if name == FALLBACK_TEMPLATE {
+        None
+    } else if is_builtin_name(&name) {
+        return Err(Error::TemplateReadOnly { name });
+    } else {
+        // A labeled template that does not load is passed over, so it
+        // could not become the default.
+        if !state
+            .registry
+            .get(&name)
+            .is_some_and(|entry| !entry.builtin && entry.template().is_some())
+        {
+            return Err(Error::TemplateNotFound { name });
+        }
+        Some(name)
+    };
+    for item in store.set_default(name).await? {
+        let change = Change::Stored {
+            name: item.name,
+            version: item.version,
+        };
+        // One change the watch is late with is enough to tell.
+        if delivered(&state, change, StatusCode::NO_CONTENT).await == StatusCode::ACCEPTED {
+            return Ok(StatusCode::ACCEPTED);
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

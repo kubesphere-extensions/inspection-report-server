@@ -735,7 +735,7 @@ jq '. + {template: "node-load", name: "巡检报告-2026-12-03"}' record.json |
 
 ### 8.1 方式一：通过模板写接口在线维护（推荐平台管理员）
 
-调用写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限（默认仅 `global-admin` 具备）。写入前服务端会自动执行与 `/previews` 相同的全量校验，不合法时返回 `400` 且不写入。
+调用写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限，设置默认模板需要 `default-template` 的 `update` 权限（默认仅 `global-admin` 具备）。写入前服务端会自动执行与 `/previews` 相同的全量校验，不合法时返回 `400` 且不写入。
 
 ```bash
 # 1. 查看所有模板及状态（ready / stale / failed）与默认模板冲突
@@ -757,6 +757,10 @@ jq -n --rawfile s my-report.yaml --arg v "$VERSION" '{source: $s, version: $v}' 
 
 # 5. 删除模板，成功返回 204
 curl -sH "$AUTH" -X DELETE "$REPORT/templates/node-load"
+
+# 6. 设为平台默认模板，成功返回 204；name 为 generic 时回退到内置模板
+curl -sH "$AUTH" -H 'Content-Type: application/json' \
+  -X PUT "$REPORT/default-template" -d '{"name": "node-load"}'
 ```
 
 关键行为说明：
@@ -764,6 +768,7 @@ curl -sH "$AUTH" -X DELETE "$REPORT/templates/node-load"
 - **保留标签**：`PUT` 更新只替换 `data["template.yaml"]`，保留 ConfigMap 上的其他标签（如 `default-template`）。
 - **409 冲突场景**：内置模板（`generic`）不可修改/删除/同名新建；名称已被不带模板标签的普通 ConfigMap 占用；`version` 过期；服务以 `templates.dir` 启动或关闭了 `templates.watch`。
 - **删除影响**：删除不校验巡检任务引用；之后再请求该模板返回 `404`。
+- **设置默认模板**：给指定模板加 `default-template` 标签并去掉其他模板上的该标签，同时消除 `defaultConflict`；指定的模板不存在或无法渲染（`failed`）时返回 `404`；指定 `generic` 时去掉所有该标签，回退到内置模板。
 
 ### 8.2 方式二：通过 `kubectl` / Helm 直接管理 ConfigMap
 

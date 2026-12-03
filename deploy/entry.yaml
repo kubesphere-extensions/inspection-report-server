@@ -1,8 +1,9 @@
 # Lets every signed-in user reach the report endpoints through Nexus:
 # POST /reports and POST /reports/export (resource reports, verb create),
 # and GET /templates and GET /templates/{name} to choose a template.
-# Previews, contexts and template writes (POST /templates, PUT and DELETE
-# /templates/{name}) stay with roles that grant them, such as global-admin:
+# Previews, contexts, template writes (POST /templates, PUT and DELETE
+# /templates/{name}) and PUT /default-template (resource default-template,
+# verb update) stay with roles that grant them, such as global-admin:
 # previews render any template a caller submits.
 apiVersion: iam.nexus.kubesphere.io/v1alpha1
 kind: GlobalRole

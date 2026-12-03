@@ -9,7 +9,7 @@
 模板放在报告服务所在命名空间、带 `inspection.nexus.kubesphere.io/report-template: "true"` 标签的 ConfigMap 中，内容在 `data["template.yaml"]`，ConfigMap 名称即模板名。示例见 [`examples/template-configmap.yaml`](../examples/template-configmap.yaml)。可以用 kubectl/Helm 直接维护 ConfigMap，也可以调用报告服务的模板写接口（见下文「通过接口维护」）。
 
 - `kubectl apply` 或 Helm 更新后，报告服务通过 watch 在数秒内生效，不需要重启。
-- 加 `inspection.nexus.kubesphere.io/default-template: "true"` 标签设为平台默认模板；没有时使用内置 `generic`。多个模板带该标签时按名称取第一个，模板列表会提示冲突。
+- 加 `inspection.nexus.kubesphere.io/default-template: "true"` 标签设为平台默认模板；没有时使用内置 `generic`。多个模板带该标签时按名称取第一个，模板列表会提示冲突。也可以调用 `PUT /default-template`（见下文「通过接口维护」），它保证只有一个模板带该标签。
 - `generic` 是内置模板名，同名 ConfigMap 会被忽略。它编译进镜像，始终可用：漏配 ConfigMap、自定义模板从未成功加载，或本地不连接 Kubernetes 启动时，报告仍可用它生成。
 - `customized`（依赖 cmft 规则组）不内置，是随部署清单下发的自定义模板，见下文「随部署下发」。
 - 模板加载失败时保留上一个可用版本继续渲染，`GET /kapis/inspection-report.nexus.kubesphere.io/v1alpha1/templates` 中该模板状态为 `stale` 并列出问题；从未成功加载的模板状态为 `failed`。
@@ -27,7 +27,7 @@
 
 ### 通过接口维护
 
-写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限（默认只有 `global-admin`），请求体的 JSON Schema 见 `schemas/template-*-request.schema.json`。保存前做与预览相同的校验（YAML 结构与表达式语法），不合法时返回 400 与 `issues`，不会写入。变量沿用下文「调试」一节：
+写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限，设置默认模板需要 `default-template` 的 `update` 权限（默认都只有 `global-admin`），请求体的 JSON Schema 见 `schemas/template-*-request.schema.json`。保存前做与预览相同的校验（YAML 结构与表达式语法），不合法时返回 400 与 `issues`，不会写入。变量沿用下文「调试」一节：
 
 ```bash
 # 新建：name 即 ConfigMap 名称，只能用小写字母、数字、- 和 .，返回 201
@@ -38,6 +38,8 @@ jq -n --rawfile s template.yaml --arg v "$VERSION" '{source: $s, version: $v}' |
   curl -sH "$AUTH" -H 'Content-Type: application/json' -X PUT "$REPORT/templates/node-load" -d @-
 # 删除，返回 204
 curl -sH "$AUTH" -X DELETE "$REPORT/templates/node-load"
+# 设为平台默认模板，返回 204；name 为 generic 时回退到内置模板
+curl -sH "$AUTH" -H 'Content-Type: application/json' -X PUT "$REPORT/default-template" -d '{"name": "node-load"}'
 ```
 
 - 返回 201、200、204 时，报告服务的模板表已包含本次写入，随后的报告请求可直接使用；若期间有人做了更晚的修改，以更晚的为准。
@@ -46,6 +48,8 @@ curl -sH "$AUTH" -X DELETE "$REPORT/templates/node-load"
 - 内置模板不可更新或删除，新建时也不能使用内置模板名，均返回 409；名称已被其他 ConfigMap 占用时同样返回 409。接口只改动带模板标签的 ConfigMap，不带该标签的同名 ConfigMap 视为不存在。
 - 报告服务以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
 - 删除不检查巡检任务是否引用该模板；之后指定该模板的报告请求返回 404。
+- 设置默认模板先给指定模板加默认模板标签，再去掉其他模板上的该标签，因此也会消除冲突。指定的模板须已在模板列表中且能渲染（`ready` 或 `stale`），否则返回 404；指定 `generic` 时去掉所有模板上的该标签。返回 204 时随后未指定模板的报告请求即使用新的默认模板，watch 未及时同步时返回 202。
+- 默认模板标签写在 ConfigMap 上：随部署下发的模板被重新 `kubectl apply -k` 时，标签会恢复为清单中的状态。
 
 ## 调试
 

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of `PUT /default-template`.",
+  "properties": {
+    "name": {
+      "description": "The template reports use when they name none: a custom template that\nloads, or the built-in `generic`, which takes the default label off\nevery custom template.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "DefaultTemplateBody",
+  "type": "object"
+}
