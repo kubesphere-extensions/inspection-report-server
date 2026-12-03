@@ -5,7 +5,8 @@ KubeSphere Nexus 巡检服务的报告服务：按可配置的报告模板，把
 本服务取代 KubeEye 扩展组件中的 `kube-eye-export-server` 在 Nexus 中的用途；旧服务冻结，KSE 中的 KubeEye 扩展继续使用旧镜像。
 
 - 设计：[docs/design.md](docs/design.md)
-- 编写模板：[docs/templates.md](docs/templates.md)
+- 模板配置教程：[docs/template-tutorial.md](docs/template-tutorial.md)
+- 编写模板（速查）：[docs/templates.md](docs/templates.md)
 - 契约：[schemas/](schemas/)（`ReportDocument`、报告模板、数据上下文的 JSON Schema）
 
 状态：第一期已实现并以 `APIService` 注册到 Nexus；第二期的模板写接口已实现，默认模板接口未实现；控制台尚未改为提交记录数据。见设计文档的[验证](docs/design.md#验证)与[待确认](docs/design.md#待确认)。

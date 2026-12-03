@@ -1,6 +1,6 @@
 # 报告模板编写指南
 
-> 写给交付工程师与平台管理员：如何编写、部署和调试巡检报告模板。设计取舍见[设计文档](./design.md)。
+> 写给交付工程师与平台管理员：如何编写、部署和调试巡检报告模板。从零开始的完整实战见[配置教程](./template-tutorial.md)，设计取舍见[设计文档](./design.md)。
 
 报告模板是一份 YAML，描述报告由哪些积木组成、每个积木从数据上下文取什么数据。字段的完整定义以 [`schemas/report-template.schema.json`](../schemas/report-template.schema.json) 为准，模板可读的数据以 [`schemas/data-context.schema.json`](../schemas/data-context.schema.json) 为准。可以从现有模板入手：复制内置的 [`generic`](../src/template/builtin/generic.yaml) 或随部署清单下发的 [`customized`](../deploy/templates/customized.yaml) 后修改。
 
