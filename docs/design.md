@@ -2,7 +2,7 @@
 
 > 本仓库的整体设计。Nexus Console 侧的契约与分期见其[巡检服务规格](https://github.com/kubesphere/kubesphere-nexus-console/blob/main/docs/specs/inspection-service.md)与[实施计划](https://github.com/kubesphere/kubesphere-nexus-console/blob/main/docs/plans/inspection-service.md)。
 
-状态：第一期的报告服务已实现（求值引擎、数据规范化、两个内置模板、JSON Schema、PDF、ConfigMap watch、限制、报告与预览接口），已以 `APIService` 注册到 Nexus；第二期的模板写接口已实现，默认模板接口未实现；控制台尚未改为提交记录数据，内置模板尚未用真实巡检记录核对。模板的写法见[报告模板编写指南](./templates.md)。
+状态：第一期的报告服务已实现（求值引擎、数据规范化、内置 `generic` 与随部署清单下发的 `customized` 模板、JSON Schema、PDF、ConfigMap watch、限制、报告与预览接口），已以 `APIService` 注册到 Nexus；第二期的模板写接口与默认模板接口已实现；控制台尚未改为提交记录数据，`generic` 与 `customized` 尚未用真实巡检记录核对。模板的写法见[报告模板编写指南](./templates.md)。
 
 ## 背景
 
@@ -23,7 +23,7 @@ Nexus 巡检服务的巡检报告由 KubeEye 的巡检结果生成。现状（Ne
   - L2 数据绑定：绑定巡检结果字段，格式化、阈值标红、排序、Top N、过滤。
   - L3 计算：跨集群聚合、派生值、条件文本。
   - L4 新数据：新增一条巡检规则后，不改代码即可在报告中展示其结果。
-- 内置的 `customized` 与 `generic` 改写为模板，代码中不保留专用组装逻辑。
+- 原有的 `customized` 与 `generic` 改写为模板，代码中不保留专用组装逻辑。
 
 ## 非目标
 
@@ -49,8 +49,8 @@ Nexus Console ──① 读取记录、巡检任务、type=json 原始结果─�
                                     inspection-report-server（Rust）
                                                   │ watch / 读写
                                                   ▼
-                                    带 label 的 ConfigMap（自定义模板）
-                                    + 镜像内置模板
+                                    带 label 的 ConfigMap（自定义模板，含随部署下发的 customized）
+                                    + 镜像内置 generic
 ```
 
 报告服务保持独立：不调用 Nexus 巡检 API 或其他服务，记录数据由控制台从 Nexus 巡检 API 读取后原样提交（KubeEye 原始对象，不做转换）。报告服务的职责：
@@ -69,7 +69,8 @@ Nexus Console ──① 读取记录、巡检任务、type=json 原始结果─�
 
 ### 存储
 
-- 内置模板编译进镜像，只读，随版本升级。保留名称 `generic` 与 `customized`。需要定制时复制为自定义模板，副本不随升级变化。
+- 镜像只内置通用模板 `generic`，只读，随版本升级，保留该名称。它是兜底：漏配 ConfigMap、自定义模板从未成功加载，或本地不连接 Kubernetes 启动时，仍有模板可用。需要定制时复制为自定义模板，副本不随升级变化。
+- `customized` 依赖 cmft 规则组，只适用于部分环境，因此不编译进镜像，作为自定义模板放在 `deploy/templates/customized.yaml`，由 `deploy/kustomization.yaml` 生成同名 ConfigMap 下发。各环境可在 overlay 中删除、修改或替换它，也可按同样方式增加其他模板。
 - 自定义模板存放在报告服务所在命名空间、带 `inspection.nexus.kubesphere.io/report-template: "true"` 标签的 ConfigMap 中，模板名为 ConfigMap 名称，内容在 `data["template.yaml"]`。报告服务 watch 这些 ConfigMap，变更秒级生效。
 - 平台默认模板：带 `inspection.nexus.kubesphere.io/default-template: "true"` 标签的自定义模板；没有时使用内置 `generic`。多个模板带该标签时取名称排序第一个并在模板列表标出冲突。
 - 交付工程师可用 Helm values 为客户提供模板；平台管理员在控制台维护（第二期）。
@@ -83,7 +84,7 @@ Nexus Console ──① 读取记录、巡检任务、type=json 原始结果─�
 
 YAML 描述结构，表达式使用 [MiniJinja](https://github.com/mitsuhiko/minijinja)。文本字段（标题、列名、单元格等）按 MiniJinja 模板渲染；表达式字段（`when`、`forEach`、`rows`、`alert`、`vars`、写成字符串的 `level`）是一个表达式，带不带 `{{ }}` 均可，保留结果的类型。字段的完整定义见 `schemas/report-template.schema.json`，写法见[报告模板编写指南](./templates.md)，示例见 `examples/template-configmap.yaml`。
 
-为了让内置 `customized` 不依赖专用代码，模板语言在积木之外提供了三项通用能力：
+为了让 `customized` 不依赖专用代码，模板语言在积木之外提供了三项通用能力：
 
 - `vars`：在顶层、`section`、表格行和摘要行的作用域中定义具名中间值。
 - 表格的 `forEach`：把各项的行合并成一张表，例如跨集群汇总。
@@ -196,7 +197,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 | `POST /templates`                     | `{ name, source }`                                        | 校验后新建自定义模板（ConfigMap），201；未生效时 202   | 第二期 |
 | `PUT /templates/{name}`               | `{ source, version? }`                                    | 校验后更新，`version` 过期时 409；未生效时 202         | 第二期 |
 | `DELETE /templates/{name}`            | -                                                         | 删除自定义模板，204；未生效时 202                      | 第二期 |
-| `PUT /default-template`               | 模板名                                                    | 设置平台默认模板                                       | 第二期 |
+| `PUT /default-template`               | `{ name }`                                                | 设置平台默认模板，204；未生效时 202                    | 第二期 |
 
 - `task`、`results` 必填（没有集群结果时显式传 `[]`），`plan` 可省略。三者是控制台从 Nexus 巡检 API 读到的原样数据：`GET tasks/{name}` 的记录、`GET plans/{plan}` 的巡检任务、`GET tasks/{name}/report?type=json` 的 `items`。不认识的字段忽略；`results[].result` 只接受对象或 `null`，类型不符（如多序列化一次成为字符串）时返回 422。
 - `scope` 为 `platform`（默认）或 `cluster`，只决定数据上下文的 `scope`。
@@ -206,6 +207,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 - 导出的 PDF 含出错积木时，响应带 `x-report-has-errors: true`。
 - 失败时返回带 `message` 的 JSON，包括无法解析的请求体；模板不合法时另带 `issues`（位置与原因）。
 - 模板写接口：报告服务以自身服务账号写 ConfigMap，谁能调用由 Nexus 入口鉴权决定，报告服务不转发调用者身份。因此报告服务只能由 Nexus 访问：部署清单带 NetworkPolicy，只放行 `kubesphere-nexus-system` 中 `app: ks-nexus-apiserver` 的 Pod，防止其他工作负载绕过 Nexus 借用服务账号。新建的 ConfigMap 只带模板标签；更新只替换 `data["template.yaml"]`，保留其他标签，始终以读取时的资源版本作前置条件提交，防止覆盖并发的标签变更；请求带 `version` 且与读取的版本不同（包括空字符串）时直接返回 409。删除以读取时的资源版本和 UID 作前置条件。接口只操作带模板标签的 ConfigMap，正在删除（带 `deletionTimestamp`，如有 finalizer）的 ConfigMap 视为不存在，watch 与重新列举也不再加载它。内存中的模板表只由 watch 按 Kubernetes 的变更顺序更新，写接口不直接修改它：写入成功后等待 watch 送达本次写入再返回：新建、更新按资源版本（模板表当前即为该版本也算送达，无变更的保存不产生事件），删除按被删除时的资源版本——删除以它为前置条件，而移除标签再加回等其他移除发生在别的版本。因此响应之后的请求看到的是本次写入或更晚的变更，迟到的响应也不会把模板表退回旧版本、删掉重建的模板或恢复已删除的模板。watch 与重新列举按 UID 区分同名的新旧 ConfigMap：同名重建视为旧对象已删除，新对象不沿用旧对象最后可用的版本。watch 超过 5 秒仍未送达时返回 202，表示写入已保存但尚未生效。`PUT`、`DELETE` 的模板名不是合法 ConfigMap 名称时返回 404。内置模板名不可新建、更新或删除（409）；以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
+- 默认模板接口：指定的模板须在模板表中且能渲染（带标签但无法加载的模板不会被选为默认，设置它没有意义），否则返回 404。先以读取时的资源版本作前置条件，用 merge patch 给它加默认模板标签，再列出其他带该标签的模板 ConfigMap 并逐个用 merge patch 去掉该标签（只改这一个标签，不需要前置条件；期间被删除的忽略）。先加后去：中途失败时指定的模板已带标签，重试即可完成。指定 `generic` 时只去标签。同一进程内的设置串行执行，避免两次设置互相去掉对方的标签。随后等待 watch 送达每个被修改的模板的新版本，全部送达返回 204，任一超时返回 202。服务账号因此需要 ConfigMap 的 `patch` 权限。
 
 ## 模板选择
 
@@ -217,7 +219,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 ### Nexus 后端
 
-- 以 `APIService` 转发报告服务，入口鉴权决定谁能调用报告、预览与模板接口。清单见 `deploy/`：入口 `GlobalRole` 为所有已登录用户放行 `reports`（`create`）与 `templates`（`get`、`list`）；预览、数据上下文与第二期的模板写接口只对拥有相应权限的角色（如 `global-admin`）开放。
+- 以 `APIService` 转发报告服务，入口鉴权决定谁能调用报告、预览与模板接口。清单见 `deploy/`：入口 `GlobalRole` 为所有已登录用户放行 `reports`（`create`）与 `templates`（`get`、`list`）；预览、数据上下文与第二期的模板写接口、默认模板接口（`default-template` 的 `update`）只对拥有相应权限的角色（如 `global-admin`）开放。
 - 提供每个集群原始 `InspectResult` 的透传，暂定 `GET tasks/{name}/report?type=json` 返回 `{ items: [{ cluster, provider?, result?, error? }] }`。KubeEye 只有单条读取支持 `type=json`，后端按记录的集群逐个读取。
 - 若控制台以巡检任务注解记录所选模板，巡检任务的创建与编辑接口需保存并返回该注解。
 
@@ -237,40 +239,41 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 | 分期   | 内容                                                                                                                                                                                      |
 | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 第一期 | 报告服务：引擎、数据规范化、两个内置模板、JSON Schema（含请求体）、PDF、ConfigMap watch 与回退、限制、报告与预览接口。Nexus：上述后端依赖。控制台：读取记录数据并提交、渲染 `ReportDocument`、巡检任务选择模板 |
+| 第一期 | 报告服务：引擎、数据规范化、`generic` 与 `customized` 模板、JSON Schema（含请求体）、PDF、ConfigMap watch 与回退、限制、报告与预览接口。Nexus：上述后端依赖。控制台：读取记录数据并提交、渲染 `ReportDocument`、巡检任务选择模板 |
 | 第二期 | 模板写接口与默认模板接口；控制台「报告模板」菜单与预览                                                                                                                                    |
 
 `ReportDocument` 的 JSON Schema 确定后，控制台可先用模拟数据开工，与报告服务、Nexus 后端并行。
 
 ## 验证
 
-- 现状：`tests/builtin_templates.rs` 以手工构造的 cmft 风格记录为夹具，逐格对比内置 `customized` 与控制台 TypeScript 实现在同一数据上的输出（单位、舍入、etcd 无数据时的回退、最高使用率的取舍），`generic` 对比概览与各类型区块。`tests/api.rs` 以提交的记录数据覆盖接口、模板选择、请求校验与大小上限、PDF 导出与预览。
+- 现状：`tests/report_templates.rs` 以手工构造的 cmft 风格记录为夹具，逐格对比 `deploy/templates/customized.yaml` 与控制台 TypeScript 实现在同一数据上的输出（单位、舍入、etcd 无数据时的回退、最高使用率的取舍），`generic` 对比概览与各类型区块。`tests/api.rs` 以提交的记录数据覆盖接口、模板选择、请求校验与大小上限、PDF 导出与预览。
 - 待完成：从真实集群采集若干份 cmft 规则的 `type=json` 原始结果替换手工夹具，预期值取 KubeEye `customized` 视图经控制台现有组装逻辑得到的报告文档。删除控制台前端实现前必须通过。
 - 模板引擎覆盖：表达式原生类型、`when`/`forEach`/`vars`、多语言回退、积木级错误、资源上限、加载失败回退。
 
-## 内置模板与原实现的差异
+## 模板与原实现的差异
 
-- 节点就绪状态：原实现读取报告时现查集群节点；现由 cmft 规则组中名为 `nodes_total`、`nodes_ready`、`nodes_unschedulable`、`nodes_not_ready` 的 PromQL 规则提供（参考查询见 `src/template/builtin/customized.yaml` 开头）。规则组补充这些规则前，该表显示 `-`。
+- 节点就绪状态：原实现读取报告时现查集群节点；现由 cmft 规则组中名为 `nodes_total`、`nodes_ready`、`nodes_unschedulable`、`nodes_not_ready` 的 PromQL 规则提供（参考查询见 `deploy/templates/customized.yaml` 开头）。规则组补充这些规则前，该表显示 `-`。
 - Prometheus 规则：原实现为每条规则排一个三行的规则表；现合并为一张「规则名称 / 规则 / 结果」表，多个结果在单元格内换行。
 - `generic`：KubeEye 的 HTML 报告不含系统组件区块，现增加该区块，列出检查失败的组件；文件变更区块按列名顺序输出名称与路径（KubeEye 原实现两列内容颠倒）；区块顺序固定为 opa、promQL、filechange、filefilter、sysctl、systemd、customcommand、nodeinfo、serviceconnect、component。自定义命令区块的列（name、nodeName、command、value）尚未与 KubeEye 核对。
 
 ## 决策记录
 
-| 决策                                   | 主要理由                                                                |
-| -------------------------------------- | ----------------------------------------------------------------------- |
-| 求值在报告服务（Rust）而非浏览器或 BFF | 单一求值器；支持预览与后续定时生成；BFF 只做代理、认证与元数据          |
-| 数据源改为 `type=json` 原始结果        | `customized` 视图的指标名单写死在 Go 中，无法满足 L4                    |
-| 记录数据由控制台读取后提交             | 报告服务保持独立，不依赖巡检 API；授权只在 Nexus 一处；可单独测试与复用 |
-| 自定义模板存 ConfigMap 并 watch        | kubectl/Helm 与控制台两条路径都可用；秒级生效                           |
-| 模板写接口用服务自身身份写 ConfigMap   | 报告服务不处理调用者身份；授权只在 Nexus 入口一处                       |
-| YAML 积木 + MiniJinja 表达式           | 有成熟 Rust 实现与沙箱；运维熟悉 Jinja；避免整份 Typst 模板的双重语义   |
-| `ReportDocument` 以 JSON Schema 为契约 | Rust 生成、TypeScript 消费，类型可校对                                  |
-| 一次性切换，不并存                     | 后端未交付，现有前端实现没有真实用户                                    |
-| 模板由请求显式指定                     | 报告服务不认识巡检任务的约定；选择规则留在控制台                        |
-| 不缓存报告                             | 数据来自请求，按名字缓存不安全；读取开销已不在报告服务                  |
-| 新仓库，旧服务冻结                     | Nexus 与 KSE 的生命周期分离，KubeEye 扩展不受影响                       |
+| 决策                                      | 主要理由                                                                |
+| ----------------------------------------- | ----------------------------------------------------------------------- |
+| 求值在报告服务（Rust）而非浏览器或 BFF    | 单一求值器；支持预览与后续定时生成；BFF 只做代理、认证与元数据          |
+| 数据源改为 `type=json` 原始结果           | `customized` 视图的指标名单写死在 Go 中，无法满足 L4                    |
+| 记录数据由控制台读取后提交                | 报告服务保持独立，不依赖巡检 API；授权只在 Nexus 一处；可单独测试与复用 |
+| 自定义模板存 ConfigMap 并 watch           | kubectl/Helm 与控制台两条路径都可用；秒级生效                           |
+| 只内置 `generic`，`customized` 随部署下发 | 环境专用的模板可按环境增删改；漏配或加载失败时仍有通用模板兜底          |
+| 模板写接口用服务自身身份写 ConfigMap      | 报告服务不处理调用者身份；授权只在 Nexus 入口一处                       |
+| YAML 积木 + MiniJinja 表达式              | 有成熟 Rust 实现与沙箱；运维熟悉 Jinja；避免整份 Typst 模板的双重语义   |
+| `ReportDocument` 以 JSON Schema 为契约    | Rust 生成、TypeScript 消费，类型可校对                                  |
+| 一次性切换，不并存                        | 后端未交付，现有前端实现没有真实用户                                    |
+| 模板由请求显式指定                        | 报告服务不认识巡检任务的约定；选择规则留在控制台                        |
+| 不缓存报告                                | 数据来自请求，按名字缓存不安全；读取开销已不在报告服务                  |
+| 新仓库，旧服务冻结                        | Nexus 与 KSE 的生命周期分离，KubeEye 扩展不受影响                       |
 
 ## 待确认
 
 - `type=json` 透传接口的最终路径与形状。
-- 由哪些平台角色访问预览、数据上下文与模板写接口（第二期模板菜单）。目前只有 `global-admin` 可以访问；预览会渲染调用者提交的任意模板，报告服务不检查模板管理权限，应只开放给可管理模板的用户。
+- 由哪些平台角色访问预览、数据上下文、模板写接口与默认模板接口（第二期模板菜单）。目前只有 `global-admin` 可以访问；预览会渲染调用者提交的任意模板，报告服务不检查模板管理权限，应只开放给可管理模板的用户。

@@ -1,4 +1,5 @@
-# Built-in customized report: the cluster health dashboard of the KubeEye
+# Customized report, deployed as the ConfigMap `customized` by
+# deploy/kustomization.yaml: the cluster health dashboard of the KubeEye
 # extension, with its tables, columns, units and rounding, computed from
 # the Prometheus results of the cmft rule group.
 #

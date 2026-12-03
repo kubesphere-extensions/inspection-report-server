@@ -256,6 +256,38 @@ impl TemplateStore for MemoryStore {
             Ok(version)
         })
     }
+
+    fn set_default(&self, name: Option<String>) -> BoxFuture<'_, Result<Vec<CustomSource>>> {
+        Box::pin(async move {
+            let mut changed = Vec::new();
+            {
+                let mut templates = self.templates.lock().unwrap();
+                if let Some(name) = &name
+                    && !templates.contains_key(name)
+                {
+                    return Err(Error::TemplateNotFound { name: name.clone() });
+                }
+                for item in templates.values_mut() {
+                    let default = name.as_ref() == Some(&item.name);
+                    if item.default_label != default {
+                        let previous = item.clone();
+                        item.default_label = default;
+                        item.version = self.version();
+                        changed.push((item.clone(), previous));
+                    }
+                }
+            }
+            for (item, previous) in &changed {
+                let item = item.clone();
+                self.written(
+                    Event::Apply(item.clone()),
+                    Event::Apply(previous.clone()),
+                    || Event::Apply(item),
+                );
+            }
+            Ok(changed.into_iter().map(|(item, _)| item).collect())
+        })
+    }
 }
 
 /// A record as the Nexus inspection API returns it, with one healthy `host`
@@ -370,12 +402,12 @@ async fn renders_reports_with_the_requested_template() {
         &api("/reports"),
         Some(with(
             record("t", "Succeeded"),
-            json!({ "template": "customized" }),
+            json!({ "template": "generic" }),
         )),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(json_of(&body)["template"]["name"], "customized");
+    assert_eq!(json_of(&body)["template"]["name"], "generic");
 
     let (status, _, _) = call(
         &app,
@@ -624,7 +656,7 @@ async fn serves_contexts_templates_and_previews() {
         .iter()
         .map(|item| item["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["custom", "customized", "generic"]);
+    assert_eq!(names, ["custom", "generic"]);
     let generic = list["items"]
         .as_array()
         .unwrap()
@@ -776,7 +808,7 @@ async fn creates_updates_and_deletes_templates() {
     for (method, name, expected) in [
         ("PUT", "generic", StatusCode::CONFLICT),
         ("PUT", "missing", StatusCode::NOT_FOUND),
-        ("DELETE", "customized", StatusCode::CONFLICT),
+        ("DELETE", "generic", StatusCode::CONFLICT),
         ("DELETE", "missing", StatusCode::NOT_FOUND),
     ] {
         let body = (method == "PUT").then(|| json!({ "source": CUSTOM }));
@@ -817,6 +849,11 @@ async fn refuses_template_writes_without_a_store() {
             Some(json!({ "source": CUSTOM })),
         ),
         ("DELETE", "/templates/custom", None),
+        (
+            "PUT",
+            "/default-template",
+            Some(json!({ "name": "custom" })),
+        ),
     ] {
         let (status, body, _) = call(&app, method, &api(path), body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{method} {path}");
@@ -872,6 +909,15 @@ async fn writes_the_watch_has_not_delivered_are_accepted() {
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_ne!(json_of(&body)["version"], "7");
     assert_eq!(version_of(&app, "custom").await, Some(json!("7")));
+
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        &api("/default-template"),
+        Some(json!({ "name": "custom" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
 
     let (status, _, _) = call(&app, "DELETE", &api("/templates/custom"), None).await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -957,4 +1003,153 @@ async fn writes_to_names_no_template_can_have_find_nothing() {
         let (status, _, _) = call(&app, "DELETE", &path, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "DELETE {name}");
     }
+}
+
+/// The templates the list marks as default and as labeled default, and the
+/// reported conflict.
+async fn defaults(app: &Router) -> (Vec<String>, Vec<String>, Value) {
+    let (_, body, _) = call(app, "GET", &api("/templates"), None).await;
+    let list = json_of(&body);
+    let names = |field: &str| {
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item[field] == true)
+            .map(|item| item["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    (
+        names("default"),
+        names("defaultLabel"),
+        list["defaultConflict"].clone(),
+    )
+}
+
+async fn set_default(app: &Router, body: Value) -> StatusCode {
+    call(app, "PUT", &api("/default-template"), Some(body))
+        .await
+        .0
+}
+
+/// Name of the template a report that names none renders with.
+async fn report_template(app: &Router) -> Value {
+    let (_, body, _) = call(
+        app,
+        "POST",
+        &api("/reports"),
+        Some(record("t", "Succeeded")),
+    )
+    .await;
+    json_of(&body)["template"]["name"].clone()
+}
+
+#[tokio::test]
+async fn sets_the_default_template() {
+    let app = app();
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        &api("/templates"),
+        Some(json!({ "name": "mine", "source": CUSTOM })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(report_template(&app).await, "generic");
+
+    assert_eq!(
+        set_default(&app, json!({ "name": "custom" })).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        defaults(&app).await,
+        (vec!["custom".into()], vec!["custom".into()], json!([]))
+    );
+    assert_eq!(report_template(&app).await, "custom");
+
+    // The label moves: one default, no conflict.
+    assert_eq!(
+        set_default(&app, json!({ "name": "mine" })).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        defaults(&app).await,
+        (vec!["mine".into()], vec!["mine".into()], json!([]))
+    );
+    assert_eq!(report_template(&app).await, "mine");
+
+    // Again changes nothing.
+    let versions = (
+        version_of(&app, "mine").await,
+        version_of(&app, "custom").await,
+    );
+    assert_eq!(
+        set_default(&app, json!({ "name": "mine" })).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        (
+            version_of(&app, "mine").await,
+            version_of(&app, "custom").await
+        ),
+        versions
+    );
+
+    // The built-in fallback: no label left.
+    assert_eq!(
+        set_default(&app, json!({ "name": "generic" })).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        defaults(&app).await,
+        (vec!["generic".into()], vec![], json!([]))
+    );
+    assert_eq!(report_template(&app).await, "generic");
+
+    for (body, expected) in [
+        (json!({ "name": "missing" }), StatusCode::NOT_FOUND),
+        (json!({ "name": "a/b" }), StatusCode::NOT_FOUND),
+        (json!({}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({ "name": "mine", "version": "1" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(set_default(&app, body.clone()).await, expected, "{body}");
+    }
+    assert_eq!(report_template(&app).await, "generic");
+}
+
+#[tokio::test]
+async fn only_templates_that_load_can_be_the_default() {
+    let app = app_with_store(Limits::default(), 1 << 20, |registry| {
+        registry.apply(CustomSource {
+            name: "broken".into(),
+            source: Some("schemaVersion: 1\n".into()),
+            version: "1".into(),
+            default_label: false,
+            uid: Some("uid-broken".into()),
+        });
+        Some(Arc::new(MemoryStore::new(registry, Watch::InOrder)))
+    });
+    assert_eq!(
+        set_default(&app, json!({ "name": "broken" })).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(report_template(&app).await, "generic");
+}
+
+#[tokio::test]
+async fn sets_the_default_once_a_lagging_watch_delivered_it() {
+    let app = app_watching(Watch::Lagging);
+    assert_eq!(
+        set_default(&app, json!({ "name": "custom" })).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(report_template(&app).await, "custom");
+    assert_eq!(
+        set_default(&app, json!({ "name": "generic" })).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(report_template(&app).await, "generic");
 }

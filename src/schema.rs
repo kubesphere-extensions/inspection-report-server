@@ -5,7 +5,8 @@ use crate::{
     context::DataContext,
     document::ReportDocument,
     server::{
-        ContextBody, CreateTemplateBody, ExportBody, PreviewBody, ReportBody, UpdateTemplateBody,
+        ContextBody, CreateTemplateBody, DefaultTemplateBody, ExportBody, PreviewBody, ReportBody,
+        UpdateTemplateBody,
     },
     template::ReportTemplate,
 };
@@ -48,6 +49,11 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
         (
             "template-update-request.schema.json",
             serde_json::to_value(schemars::schema_for!(UpdateTemplateBody))
+                .expect("schema serializes"),
+        ),
+        (
+            "template-default-request.schema.json",
+            serde_json::to_value(schemars::schema_for!(DefaultTemplateBody))
                 .expect("schema serializes"),
         ),
     ]
