@@ -27,7 +27,7 @@ use crate::{
     template::{
         ReportTemplate, is_builtin_name,
         registry::{CustomSource, Registry, Selection, TemplateEntry},
-        store::{TemplateStore, is_valid_name},
+        store::{TemplateStore, Updated, is_valid_name},
     },
 };
 
@@ -433,11 +433,17 @@ async fn get_template(
 }
 
 fn store(state: &AppState) -> Result<&dyn TemplateStore> {
-    state.store.as_deref().ok_or(Error::TemplatesReadOnly)
+    state.store.as_deref().ok_or(Error::NoTemplateStore)
 }
 
-/// Refuses writes to built-in templates.
+/// Refuses writes to built-in templates; no template has a name that
+/// cannot name a ConfigMap.
 fn writable(name: &str) -> Result<()> {
+    if !is_valid_name(name) {
+        return Err(Error::TemplateNotFound {
+            name: name.to_owned(),
+        });
+    }
     if is_builtin_name(name) {
         return Err(Error::TemplateReadOnly {
             name: name.to_owned(),
@@ -465,15 +471,16 @@ async fn create_template(
     compile(&state, &source)?;
     let seen = state.registry.custom_version(&name);
     let stored = store.create(name, source).await?;
-    Ok((StatusCode::CREATED, Json(written(&state, stored, seen))))
+    Ok((
+        StatusCode::CREATED,
+        Json(written(&state, stored, &[seen.as_deref(), None])),
+    ))
 }
 
 /// Lets callers read their own write right away, unless the watch got
 /// ahead of this response, and answers with the version written.
-fn written(state: &AppState, stored: CustomSource, seen: Option<String>) -> TemplateDetail {
-    state
-        .registry
-        .apply_written(stored.clone(), seen.as_deref());
+fn written(state: &AppState, stored: CustomSource, superseded: &[Option<&str>]) -> TemplateDetail {
+    state.registry.apply_written(stored.clone(), superseded);
     let entry = state.registry.entry_of(stored);
     let default = state.registry.default_entry().name;
     TemplateDetail {
@@ -493,10 +500,14 @@ async fn update_template(
     writable(&name)?;
     compile(&state, &body.source)?;
     let seen = state.registry.custom_version(&name);
-    let stored = store
+    let Updated { item, replaced } = store
         .update(name.clone(), body.source, body.version)
         .await?;
-    Ok(Json(written(&state, stored, seen)))
+    Ok(Json(written(
+        &state,
+        item,
+        &[seen.as_deref(), Some(&replaced)],
+    )))
 }
 
 /// Deletes a custom template. Reports that name it fail with 404 after.
@@ -507,8 +518,10 @@ async fn delete_template(
     let store = store(&state)?;
     writable(&name)?;
     let seen = state.registry.custom_version(&name);
-    store.delete(name.clone()).await?;
-    state.registry.remove_written(&name, seen.as_deref());
+    let deleted = store.delete(name.clone()).await?;
+    state
+        .registry
+        .remove_written(&name, &[seen.as_deref(), Some(&deleted)]);
     Ok(StatusCode::NO_CONTENT)
 }
 

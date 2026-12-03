@@ -244,17 +244,19 @@ impl Registry {
             .map(|entry| entry.version.clone())
     }
 
-    /// Applies a write the server made unless the template changed since
-    /// `seen` (its [`Registry::custom_version`] before the write): then the
-    /// watch has delivered something at least as new, and an early apply
-    /// could only bring back an older version. Returns whether it applied.
-    pub fn apply_written(&self, item: CustomSource, seen: Option<&str>) -> bool {
+    /// Applies a write the server made while the template is at a version
+    /// the write supersedes: the one the registry had before the write
+    /// ([`Registry::custom_version`]) or the one the write replaced, which
+    /// a lagging watch may deliver meanwhile (`None` for no template). Any
+    /// other version came later from the watch, and applying the write
+    /// would bring back an older one. Returns whether it applied.
+    pub fn apply_written(&self, item: CustomSource, superseded: &[Option<&str>]) -> bool {
         if Self::is_builtin(&item.name) {
             return false;
         }
         let mut applied = false;
         self.entries.rcu(|entries| {
-            applied = unchanged(entries, &item.name, seen);
+            applied = superseded.contains(&current_version(entries, &item.name));
             let mut entries = BTreeMap::clone(entries);
             if applied {
                 let entry = self.custom_entry(item.clone(), entries.get(&item.name));
@@ -265,12 +267,14 @@ impl Registry {
         applied
     }
 
-    /// Removes a template the server deleted unless it changed since
-    /// `seen`, as when it was created again and the watch delivered that.
-    pub fn remove_written(&self, name: &str, seen: Option<&str>) -> bool {
+    /// Removes a template the server deleted while it is at a version the
+    /// delete supersedes, as for [`Registry::apply_written`]; a version
+    /// created since stays.
+    pub fn remove_written(&self, name: &str, superseded: &[Option<&str>]) -> bool {
         let mut removed = false;
         self.entries.rcu(|entries| {
-            removed = seen.is_some() && unchanged(entries, name, seen);
+            let current = current_version(entries, name);
+            removed = current.is_some() && superseded.contains(&current);
             let mut entries = BTreeMap::clone(entries);
             if removed {
                 entries.remove(name);
@@ -349,13 +353,15 @@ impl Registry {
     }
 }
 
-/// Whether the custom template `name` still has version `seen`.
-fn unchanged(entries: &BTreeMap<String, TemplateEntry>, name: &str, seen: Option<&str>) -> bool {
-    let current = entries
+/// Version of the custom template `name`, `None` when there is none.
+fn current_version<'a>(
+    entries: &'a BTreeMap<String, TemplateEntry>,
+    name: &str,
+) -> Option<&'a str> {
+    entries
         .get(name)
         .filter(|entry| !entry.builtin)
-        .map(|entry| entry.version.as_str());
-    current == seen
+        .map(|entry| entry.version.as_str())
 }
 
 fn selection(entry: TemplateEntry) -> Selection {
@@ -478,21 +484,26 @@ mod tests {
         registry.apply(custom("mine", Some(VALID), "1", false));
         // The watch delivered version 3 before the response of version 2.
         registry.apply(custom("mine", Some(VALID), "3", false));
-        assert!(!registry.apply_written(custom("mine", Some(VALID), "2", false), Some("1")));
+        let written = |version: &str| custom("mine", Some(VALID), version, false);
+        assert!(!registry.apply_written(written("2"), &[Some("1"), Some("1")]));
         assert_eq!(registry.custom_version("mine").as_deref(), Some("3"));
-        assert!(registry.apply_written(custom("mine", Some(VALID), "4", false), Some("3")));
+        assert!(registry.apply_written(written("4"), &[Some("3"), Some("3")]));
         assert_eq!(registry.custom_version("mine").as_deref(), Some("4"));
+        // A lagging watch delivered the version the write replaced.
+        registry.apply(written("5"));
+        assert!(registry.apply_written(written("6"), &[Some("4"), Some("5")]));
+        assert_eq!(registry.custom_version("mine").as_deref(), Some("6"));
 
-        assert!(registry.apply_written(custom("new", Some(VALID), "5", false), None));
-        assert!(!registry.apply_written(custom("new", Some(VALID), "6", false), None));
-        assert!(!registry.apply_written(custom("generic", Some(VALID), "7", false), None));
+        assert!(registry.apply_written(custom("new", Some(VALID), "7", false), &[None]));
+        assert!(!registry.apply_written(custom("new", Some(VALID), "8", false), &[None]));
+        assert!(!registry.apply_written(custom("generic", Some(VALID), "9", false), &[None]));
 
         // Created again since the delete: keep the new one.
-        assert!(!registry.remove_written("mine", Some("3")));
+        assert!(!registry.remove_written("mine", &[Some("4"), Some("5")]));
         assert!(registry.get("mine").is_some());
-        assert!(registry.remove_written("mine", Some("4")));
+        assert!(registry.remove_written("mine", &[Some("4"), Some("6")]));
         assert!(registry.get("mine").is_none());
-        assert!(!registry.remove_written("generic", None));
+        assert!(!registry.remove_written("generic", &[None]));
         assert!(registry.get("generic").is_some());
     }
 

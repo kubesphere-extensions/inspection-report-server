@@ -14,6 +14,13 @@ use kube::{
 use super::registry::{CustomSource, TEMPLATE_KEY, TEMPLATE_LABEL};
 use crate::error::{Error, Result};
 
+/// An update as stored: the template written and the version it replaced.
+#[derive(Debug, Clone)]
+pub struct Updated {
+    pub item: CustomSource,
+    pub replaced: String,
+}
+
 /// Writes custom templates. Each call returns once the write is stored;
 /// the registry picks it up from the store's watch as well, so applying the
 /// result to the registry early only lets callers read their own writes.
@@ -30,9 +37,10 @@ pub trait TemplateStore: Send + Sync {
         name: String,
         source: String,
         version: Option<String>,
-    ) -> BoxFuture<'_, Result<CustomSource>>;
+    ) -> BoxFuture<'_, Result<Updated>>;
 
-    fn delete(&self, name: String) -> BoxFuture<'_, Result<()>>;
+    /// Deletes a template and returns the version deleted.
+    fn delete(&self, name: String) -> BoxFuture<'_, Result<String>>;
 }
 
 /// Templates as labeled ConfigMaps of one namespace.
@@ -50,6 +58,13 @@ impl ConfigMapStore {
     /// The ConfigMap of a template. ConfigMaps without the template label
     /// are not templates, and the API must not change them.
     async fn get(&self, name: &str) -> Result<ConfigMap> {
+        // Anything else is no ConfigMap name, and must not reach the
+        // request path.
+        if !is_valid_name(name) {
+            return Err(Error::TemplateNotFound {
+                name: name.to_owned(),
+            });
+        }
         let config_map = self
             .api
             .get_opt(name)
@@ -122,7 +137,7 @@ impl TemplateStore for ConfigMapStore {
         name: String,
         source: String,
         version: Option<String>,
-    ) -> BoxFuture<'_, Result<CustomSource>> {
+    ) -> BoxFuture<'_, Result<Updated>> {
         Box::pin(async move {
             let mut config_map = self.get(&name).await?;
             // Replace exactly what was read: an empty resource version would
@@ -145,11 +160,14 @@ impl TemplateStore for ConfigMapStore {
                 .replace(&name, &PostParams::default(), &config_map)
                 .await
                 .map_err(|error| kube_error(&name, error))?;
-            stored(&name, &replaced)
+            Ok(Updated {
+                item: stored(&name, &replaced)?,
+                replaced: config_map.metadata.resource_version.unwrap_or_default(),
+            })
         })
     }
 
-    fn delete(&self, name: String) -> BoxFuture<'_, Result<()>> {
+    fn delete(&self, name: String) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
             let config_map = self.get(&name).await?;
             // Delete the ConfigMap checked above, not one relabeled or
@@ -165,7 +183,7 @@ impl TemplateStore for ConfigMapStore {
                 .delete(&name, &params)
                 .await
                 .map_err(|error| kube_error(&name, error))?;
-            Ok(())
+            Ok(config_map.metadata.resource_version.unwrap_or_default())
         })
     }
 }

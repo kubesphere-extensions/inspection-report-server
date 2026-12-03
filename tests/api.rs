@@ -21,7 +21,7 @@ use inspection_report_server::{
     server::{AppState, router},
     template::{
         registry::{CustomSource, Registry},
-        store::TemplateStore,
+        store::{TemplateStore, Updated},
     },
 };
 use serde_json::{Value, json};
@@ -52,12 +52,7 @@ fn app_with_store(
 ) -> Router {
     let engine = Arc::new(Engine::new(limits));
     let registry = Arc::new(Registry::new(engine.clone(), 1 << 20).unwrap());
-    registry.apply(CustomSource {
-        name: "custom".into(),
-        source: Some(CUSTOM.into()),
-        version: "7".into(),
-        default_label: false,
-    });
+    registry.apply(custom_template("7", CUSTOM));
     registry.set_ready();
     let store = store(registry.clone());
     let state = AppState {
@@ -69,6 +64,16 @@ fn app_with_store(
     router(state, DEFAULT_BASE_PATH, max_body_bytes)
 }
 
+/// The `custom` template at `version`, which every app starts with at 7.
+fn custom_template(version: &str, source: &str) -> CustomSource {
+    CustomSource {
+        name: "custom".into(),
+        source: Some(source.into()),
+        version: version.into(),
+        default_label: false,
+    }
+}
+
 /// Templates in memory, as ConfigMaps would hold them, starting with the
 /// `custom` template the registry has.
 struct MemoryStore {
@@ -78,12 +83,7 @@ struct MemoryStore {
 
 impl Default for MemoryStore {
     fn default() -> Self {
-        let custom = CustomSource {
-            name: "custom".into(),
-            source: Some(CUSTOM.into()),
-            version: "7".into(),
-            default_label: false,
-        };
+        let custom = custom_template("7", CUSTOM);
         Self {
             templates: Mutex::new(BTreeMap::from([("custom".to_owned(), custom)])),
             next_version: Mutex::new(8),
@@ -122,7 +122,7 @@ impl TemplateStore for MemoryStore {
         name: String,
         source: String,
         version: Option<String>,
-    ) -> BoxFuture<'_, Result<CustomSource>> {
+    ) -> BoxFuture<'_, Result<Updated>> {
         Box::pin(async move {
             let mut templates = self.templates.lock().unwrap();
             let Some(item) = templates.get_mut(&name) else {
@@ -131,16 +131,19 @@ impl TemplateStore for MemoryStore {
             if version.is_some_and(|version| version != item.version) {
                 return Err(Error::TemplateConflict { name });
             }
+            let replaced = std::mem::replace(&mut item.version, self.version());
             item.source = Some(source);
-            item.version = self.version();
-            Ok(item.clone())
+            Ok(Updated {
+                item: item.clone(),
+                replaced,
+            })
         })
     }
 
-    fn delete(&self, name: String) -> BoxFuture<'_, Result<()>> {
+    fn delete(&self, name: String) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
             match self.templates.lock().unwrap().remove(&name) {
-                Some(_) => Ok(()),
+                Some(item) => Ok(item.version),
                 None => Err(Error::TemplateNotFound { name }),
             }
         })
@@ -718,59 +721,65 @@ async fn refuses_template_writes_without_a_store() {
     assert_eq!(status, StatusCode::OK);
 }
 
-/// A store whose writes return only after the watch delivered a later
-/// change of the same template, as when two writes race.
-struct LaggingStore {
+/// A store whose writes return after the watch delivered another version
+/// of `custom`: a later one, as when two writes race, or, when `behind`, the
+/// external change each write is based on, as when the watch lags.
+struct RacingStore {
     registry: Arc<Registry>,
+    behind: bool,
 }
 
-impl LaggingStore {
-    fn later(&self, version: &str, title: &str) {
-        self.registry.apply(CustomSource {
-            name: "custom".into(),
-            source: Some(CUSTOM.replace("Custom", title)),
-            version: version.into(),
-            default_label: false,
-        });
+impl RacingStore {
+    fn deliver(&self, version: &str) {
+        let source = CUSTOM.replace("Custom", &format!("Version {version}"));
+        self.registry.apply(custom_template(version, &source));
     }
 }
 
-impl TemplateStore for LaggingStore {
+impl TemplateStore for RacingStore {
     fn create(&self, name: String, _: String) -> BoxFuture<'_, Result<CustomSource>> {
         Box::pin(async move { Err(Error::TemplateExists { name }) })
     }
 
     fn update(
         &self,
-        name: String,
+        _: String,
         source: String,
         _: Option<String>,
-    ) -> BoxFuture<'_, Result<CustomSource>> {
+    ) -> BoxFuture<'_, Result<Updated>> {
         Box::pin(async move {
-            self.later("9", "Later");
-            Ok(CustomSource {
-                name,
-                source: Some(source),
-                version: "8".into(),
-                default_label: false,
+            // Based on version 8, which someone else wrote over 7.
+            self.deliver(if self.behind { "8" } else { "10" });
+            Ok(Updated {
+                item: custom_template("9", &source),
+                replaced: "8".into(),
             })
         })
     }
 
-    fn delete(&self, _: String) -> BoxFuture<'_, Result<()>> {
+    fn delete(&self, _: String) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            // Created again after the delete, and the watch saw it.
-            self.later("10", "Again");
-            Ok(())
+            // Deleted version 11; when not behind, created again as 12.
+            self.deliver(if self.behind { "11" } else { "12" });
+            Ok("11".into())
         })
     }
 }
 
+fn racing_app(behind: bool) -> Router {
+    app_with_store(Limits::default(), 1 << 20, move |registry| {
+        Some(Arc::new(RacingStore { registry, behind }))
+    })
+}
+
+async fn custom_version(app: &Router) -> Option<Value> {
+    let (status, body, _) = call(app, "GET", &api("/templates/custom"), None).await;
+    (status == StatusCode::OK).then(|| json_of(&body)["version"].clone())
+}
+
 #[tokio::test]
 async fn late_write_responses_do_not_undo_newer_versions() {
-    let app = app_with_store(Limits::default(), 1 << 20, |registry| {
-        Some(Arc::new(LaggingStore { registry }))
-    });
+    let app = racing_app(false);
     let source = CUSTOM.replace("Custom", "Mine");
     let (status, body, _) = call(
         &app,
@@ -781,14 +790,41 @@ async fn late_write_responses_do_not_undo_newer_versions() {
     .await;
     assert_eq!(status, StatusCode::OK);
     // The response describes the write; the registry keeps the newer one.
-    assert_eq!(json_of(&body)["version"], "8");
-    assert_eq!(json_of(&body)["source"], source.as_str());
-    let (_, body, _) = call(&app, "GET", &api("/templates/custom"), None).await;
     assert_eq!(json_of(&body)["version"], "9");
+    assert_eq!(json_of(&body)["source"], source.as_str());
+    assert_eq!(custom_version(&app).await, Some(json!("10")));
 
     let (status, _, _) = call(&app, "DELETE", &api("/templates/custom"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, body, _) = call(&app, "GET", &api("/templates/custom"), None).await;
+    assert_eq!(custom_version(&app).await, Some(json!("12")));
+}
+
+#[tokio::test]
+async fn writes_apply_over_the_version_they_replaced() {
+    let app = racing_app(true);
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        &api("/templates/custom"),
+        Some(json!({ "source": CUSTOM })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(json_of(&body)["version"], "10");
+    assert_eq!(custom_version(&app).await, Some(json!("9")));
+
+    let (status, _, _) = call(&app, "DELETE", &api("/templates/custom"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(custom_version(&app).await, None);
+}
+
+#[tokio::test]
+async fn writes_to_names_no_template_can_have_find_nothing() {
+    let app = app();
+    for name in ["a%2Fb", "foo%20bar", "..", "Custom"] {
+        let path = api(&format!("/templates/{name}"));
+        let (status, _, _) = call(&app, "PUT", &path, Some(json!({ "source": CUSTOM }))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "PUT {name}");
+        let (status, _, _) = call(&app, "DELETE", &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "DELETE {name}");
+    }
 }

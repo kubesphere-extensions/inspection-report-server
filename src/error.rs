@@ -40,7 +40,7 @@ pub enum Error {
     /// The server has nowhere to write templates, as when it reads them
     /// from a directory.
     #[snafu(display("this server does not store report templates"))]
-    TemplatesReadOnly,
+    NoTemplateStore,
 
     #[snafu(display("invalid report template: {message}"))]
     InvalidTemplate {
@@ -93,7 +93,7 @@ impl Error {
             Error::TemplateReadOnly { .. }
             | Error::TemplateExists { .. }
             | Error::TemplateConflict { .. }
-            | Error::TemplatesReadOnly
+            | Error::NoTemplateStore
             | Error::NotFinished { .. }
             | Error::NothingToExport { .. } => StatusCode::CONFLICT,
             Error::RenderTimeout => StatusCode::UNPROCESSABLE_ENTITY,
