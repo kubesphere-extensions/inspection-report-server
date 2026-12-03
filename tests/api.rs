@@ -18,7 +18,7 @@ use inspection_report_server::{
     error::{Error, Result},
     pdf::PdfRenderer,
     record::PLAN_NAME_LABEL,
-    server::{AppState, router},
+    server::{AppState, DELIVERY_TIMEOUT, router},
     template::{
         registry::{CustomSource, Registry},
         store::TemplateStore,
@@ -60,6 +60,7 @@ fn app_with_store(
         registry,
         pdf: Arc::new(PdfRenderer::new(&[], 1 << 20)),
         store,
+        delivery_timeout: DELIVERY_TIMEOUT,
     };
     router(state, DEFAULT_BASE_PATH, max_body_bytes)
 }
@@ -86,6 +87,8 @@ enum Watch {
     /// Older changes still in the stream, then each write, well after the
     /// write's response.
     Lagging,
+    /// Nothing, as when the watch is reconnecting.
+    Stalled,
 }
 
 /// Templates in memory, as ConfigMaps would hold them, starting with the
@@ -133,13 +136,26 @@ impl MemoryStore {
 
     /// Delivers a write as `watch` says; `older` is a change that came
     /// before it, `later` one another client made right after it.
-    fn written(&self, write: Event, older: Event, later: Event) {
+    fn written(&self, write: Event, older: Event, later: impl FnOnce() -> Event) {
         match self.watch {
             Watch::InOrder => Self::deliver(&self.registry, write),
             Watch::ThenLaterChange => {
                 Self::deliver(&self.registry, write);
+                // Another client's change is stored too.
+                let later = later();
+                let mut templates = self.templates.lock().unwrap();
+                match &later {
+                    Event::Apply(item) => {
+                        templates.insert(item.name.clone(), item.clone());
+                    }
+                    Event::Delete(name, _) => {
+                        templates.remove(name);
+                    }
+                }
+                drop(templates);
                 Self::deliver(&self.registry, later);
             }
+            Watch::Stalled => {}
             Watch::Lagging => {
                 let registry = self.registry.clone();
                 tokio::spawn(async move {
@@ -185,7 +201,7 @@ impl TemplateStore for MemoryStore {
             // Another client deletes it right away.
             let deleted = Event::Delete(name.clone(), uid.clone());
             let older = Event::Delete(name, "uid-before".into());
-            self.written(Event::Apply(item.clone()), older, deleted);
+            self.written(Event::Apply(item.clone()), older, || deleted);
             Ok(item)
         })
     }
@@ -210,11 +226,10 @@ impl TemplateStore for MemoryStore {
                 item.source = Some(source);
                 (item.clone(), previous)
             };
-            let later = Self::other(&item, self.version());
             self.written(
                 Event::Apply(item.clone()),
                 Event::Apply(Self::other(&previous, previous.version.clone())),
-                Event::Apply(later),
+                || Event::Apply(Self::other(&item, self.version())),
             );
             Ok(item)
         })
@@ -227,16 +242,18 @@ impl TemplateStore for MemoryStore {
             };
             let uid = item.uid.clone().unwrap();
             // Another client creates it again right away.
-            let again = CustomSource {
-                uid: Some(format!("{uid}-again")),
-                ..Self::other(&item, self.version())
-            };
+            let version = item.version.clone();
             self.written(
                 Event::Delete(name, uid.clone()),
-                Event::Apply(item),
-                Event::Apply(again),
+                Event::Apply(item.clone()),
+                || {
+                    Event::Apply(CustomSource {
+                        uid: Some(format!("{uid}-again")),
+                        ..Self::other(&item, self.version())
+                    })
+                },
             );
-            Ok(uid)
+            Ok(version)
         })
     }
 }
@@ -818,7 +835,49 @@ fn app_watching(watch: Watch) -> Router {
     })
 }
 
-/// Version of `custom` the app has, `None` when it has none.
+#[tokio::test]
+async fn writes_the_watch_has_not_delivered_are_accepted() {
+    let engine = Arc::new(Engine::new(Limits::default()));
+    let registry = Arc::new(Registry::new(engine.clone(), 1 << 20).unwrap());
+    registry.apply(custom_template("7", CUSTOM));
+    registry.set_ready();
+    let state = AppState {
+        engine,
+        registry: registry.clone(),
+        pdf: Arc::new(PdfRenderer::new(&[], 1 << 20)),
+        store: Some(Arc::new(MemoryStore::new(registry, Watch::Stalled))),
+        delivery_timeout: std::time::Duration::from_millis(20),
+    };
+    let app = router(state, DEFAULT_BASE_PATH, 1 << 20);
+
+    // Stored, not in effect yet: 202 with what was stored.
+    let (status, body, _) = call(
+        &app,
+        "POST",
+        &api("/templates"),
+        Some(json!({ "name": "mine", "source": CUSTOM })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(json_of(&body)["name"], "mine");
+    assert_eq!(version_of(&app, "mine").await, None);
+
+    let (status, body, _) = call(
+        &app,
+        "PUT",
+        &api("/templates/custom"),
+        Some(json!({ "source": CUSTOM, "version": "7" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_ne!(json_of(&body)["version"], "7");
+    assert_eq!(version_of(&app, "custom").await, Some(json!("7")));
+
+    let (status, _, _) = call(&app, "DELETE", &api("/templates/custom"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+}
+
+/// Version of template `name` the app has, `None` when it has none.
 async fn version_of(app: &Router, name: &str) -> Option<Value> {
     let (status, body, _) = call(app, "GET", &api(&format!("/templates/{name}")), None).await;
     (status == StatusCode::OK).then(|| json_of(&body)["version"].clone())
@@ -881,7 +940,7 @@ async fn writes_answer_once_a_lagging_watch_delivered_them() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(version_of(&app, "mine").await, Some(json!("10")));
+    assert_eq!(version_of(&app, "mine").await, Some(json!("9")));
 
     let (status, _, _) = call(&app, "DELETE", &api("/templates/custom"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);

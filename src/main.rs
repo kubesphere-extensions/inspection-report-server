@@ -5,7 +5,7 @@ use inspection_report_server::{
     engine::Engine,
     error::{Error, Result},
     pdf::PdfRenderer,
-    server::{AppState, router},
+    server::{AppState, DELIVERY_TIMEOUT, router},
     template::{
         registry::{CustomSource, Registry, watch},
         store::{ConfigMapStore, TemplateStore},
@@ -56,6 +56,7 @@ async fn main() -> Result<()> {
         registry,
         pdf: Arc::new(pdf),
         store,
+        delivery_timeout: DELIVERY_TIMEOUT,
     };
 
     let address = format!("{}:{}", config.server.host, config.server.port);

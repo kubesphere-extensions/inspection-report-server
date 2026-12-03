@@ -193,9 +193,9 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 | `POST /previews`                      | 同 `/contexts`，另加 `source`（模板 YAML）                | 用未保存的模板试算，返回 `ReportDocument`              | 第一期 |
 | `GET /templates`                      | -                                                         | 模板列表：名称、显示名、内置或自定义、默认、状态与错误 | 第一期 |
 | `GET /templates/{name}`               | -                                                         | 模板内容                                               | 第一期 |
-| `POST /templates`                     | `{ name, source }`                                        | 校验后新建自定义模板（ConfigMap），201                 | 第二期 |
-| `PUT /templates/{name}`               | `{ source, version? }`                                    | 校验后更新自定义模板，`version` 过期时 409             | 第二期 |
-| `DELETE /templates/{name}`            | -                                                         | 删除自定义模板，204                                    | 第二期 |
+| `POST /templates`                     | `{ name, source }`                                        | 校验后新建自定义模板（ConfigMap），201；未生效时 202   | 第二期 |
+| `PUT /templates/{name}`               | `{ source, version? }`                                    | 校验后更新，`version` 过期时 409；未生效时 202         | 第二期 |
+| `DELETE /templates/{name}`            | -                                                         | 删除自定义模板，204；未生效时 202                      | 第二期 |
 | `PUT /default-template`               | 模板名                                                    | 设置平台默认模板                                       | 第二期 |
 
 - `task`、`results` 必填（没有集群结果时显式传 `[]`），`plan` 可省略。三者是控制台从 Nexus 巡检 API 读到的原样数据：`GET tasks/{name}` 的记录、`GET plans/{plan}` 的巡检任务、`GET tasks/{name}/report?type=json` 的 `items`。不认识的字段忽略；`results[].result` 只接受对象或 `null`，类型不符（如多序列化一次成为字符串）时返回 422。
@@ -205,7 +205,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 - 导出以 `name` 作为 PDF 的文件名与报告标题，与控制台原导出一致；模板的 `title` 只是默认名称。`task.status.phase` 不是 `Succeeded` 或 `Failed` 时返回 409；没有任何集群有可用结果时同样返回 409。集群是否可用与报告的 `failedClusters` 口径一致：带非空 `error` 或没有 `result` 的集群不可用（包括平台巡检的 global 集群失败）。部分集群失败时照常导出，由控制台据 `failedClusters` 先行确认。
 - 导出的 PDF 含出错积木时，响应带 `x-report-has-errors: true`。
 - 失败时返回带 `message` 的 JSON，包括无法解析的请求体；模板不合法时另带 `issues`（位置与原因）。
-- 模板写接口：报告服务以自身服务账号写 ConfigMap，谁能调用由 Nexus 入口鉴权决定，报告服务不转发调用者身份。因此报告服务只能由 Nexus 访问：部署清单带 NetworkPolicy，只放行 `kubesphere-nexus-system` 中 `app: ks-nexus-apiserver` 的 Pod，防止其他工作负载绕过 Nexus 借用服务账号。新建的 ConfigMap 只带模板标签；更新只替换 `data["template.yaml"]`，保留其他标签，始终以读取时的资源版本作前置条件提交，防止覆盖并发的标签变更；请求带 `version` 且与读取的版本不同（包括空字符串）时直接返回 409。删除以读取时的资源版本和 UID 作前置条件。接口只操作带模板标签的 ConfigMap，正在删除（带 `deletionTimestamp`，如有 finalizer）的 ConfigMap 视为不存在，watch 与重新列举也不再加载它。内存中的模板表只由 watch 按 Kubernetes 的变更顺序更新，写接口不直接修改它：写入成功后等待 watch 送达本次写入（新建、更新按资源版本，删除按 ConfigMap UID）再返回，因此响应之后的请求看到的是本次写入或更晚的变更，迟到的响应也不会把模板表退回旧版本、删掉重建的模板或恢复已删除的模板。watch 超过 5 秒仍未送达时照常返回，写入在送达后生效。`PUT`、`DELETE` 的模板名不是合法 ConfigMap 名称时返回 404。内置模板名不可新建、更新或删除（409）；以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
+- 模板写接口：报告服务以自身服务账号写 ConfigMap，谁能调用由 Nexus 入口鉴权决定，报告服务不转发调用者身份。因此报告服务只能由 Nexus 访问：部署清单带 NetworkPolicy，只放行 `kubesphere-nexus-system` 中 `app: ks-nexus-apiserver` 的 Pod，防止其他工作负载绕过 Nexus 借用服务账号。新建的 ConfigMap 只带模板标签；更新只替换 `data["template.yaml"]`，保留其他标签，始终以读取时的资源版本作前置条件提交，防止覆盖并发的标签变更；请求带 `version` 且与读取的版本不同（包括空字符串）时直接返回 409。删除以读取时的资源版本和 UID 作前置条件。接口只操作带模板标签的 ConfigMap，正在删除（带 `deletionTimestamp`，如有 finalizer）的 ConfigMap 视为不存在，watch 与重新列举也不再加载它。内存中的模板表只由 watch 按 Kubernetes 的变更顺序更新，写接口不直接修改它：写入成功后等待 watch 送达本次写入再返回：新建、更新按资源版本（模板表当前即为该版本也算送达，无变更的保存不产生事件），删除按被删除时的资源版本——删除以它为前置条件，而移除标签再加回等其他移除发生在别的版本。因此响应之后的请求看到的是本次写入或更晚的变更，迟到的响应也不会把模板表退回旧版本、删掉重建的模板或恢复已删除的模板。watch 与重新列举按 UID 区分同名的新旧 ConfigMap：同名重建视为旧对象已删除，新对象不沿用旧对象最后可用的版本。watch 超过 5 秒仍未送达时返回 202，表示写入已保存但尚未生效。`PUT`、`DELETE` 的模板名不是合法 ConfigMap 名称时返回 404。内置模板名不可新建、更新或删除（409）；以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
 
 ## 模板选择
 

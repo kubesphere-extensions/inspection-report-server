@@ -31,7 +31,8 @@ pub trait TemplateStore: Send + Sync {
         version: Option<String>,
     ) -> BoxFuture<'_, Result<CustomSource>>;
 
-    /// Deletes a template and returns the UID of what it deleted.
+    /// Deletes a template and returns the version it deleted: the delete
+    /// fails unless the template is still at that version.
     fn delete(&self, name: String) -> BoxFuture<'_, Result<String>>;
 }
 
@@ -172,7 +173,7 @@ impl TemplateStore for ConfigMapStore {
                 .delete(&name, &params)
                 .await
                 .map_err(|error| kube_error(&name, error))?;
-            Ok(config_map.metadata.uid.unwrap_or_default())
+            Ok(config_map.metadata.resource_version.unwrap_or_default())
         })
     }
 }

@@ -8,7 +8,7 @@ KubeSphere Nexus 巡检服务的报告服务：按可配置的报告模板，把
 - 编写模板：[docs/templates.md](docs/templates.md)
 - 契约：[schemas/](schemas/)（`ReportDocument`、报告模板、数据上下文的 JSON Schema）
 
-状态：第一期已实现，尚未接入 Nexus 后端，见设计文档的[验证](docs/design.md#验证)与[待确认](docs/design.md#待确认)。
+状态：第一期已实现并以 `APIService` 注册到 Nexus；第二期的模板写接口已实现，默认模板接口未实现；控制台尚未改为提交记录数据。见设计文档的[验证](docs/design.md#验证)与[待确认](docs/design.md#待确认)。
 
 ## 开发
 
@@ -48,13 +48,13 @@ APP_TEMPLATES__DIR=./examples/templates cargo run
 | `GET /templates`              | -                                                         | 模板列表与状态                             |
 | `GET /templates/{name}`       | -                                                         | 模板内容                                   |
 | `POST /templates`             | `{ name, source }`                                        | 校验后新建自定义模板，返回 201 与模板内容  |
-| `PUT /templates/{name}`       | `{ source, version? }`                                    | 校验后更新自定义模板，返回模板内容         |
+| `PUT /templates/{name}`       | `{ source, version? }`                                    | 校验后更新自定义模板，返回 200 与模板内容  |
 | `DELETE /templates/{name}`    | -                                                         | 删除自定义模板，返回 204                   |
 | `GET /healthz`、`GET /readyz` | -                                                         | 存活与就绪（模板加载完成后就绪），不带前缀 |
 
 `template` 未指定时使用平台默认模板，指定的模板不存在时返回 404。请求体默认不超过 32 MiB（`server.max_body_bytes`）。
 
-模板写接口把模板写入带模板标签的 ConfigMap，返回时已生效；内置模板不可修改或删除（409），模板不合法时返回 400 与 `issues`。以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
+模板写接口把模板写入带模板标签的 ConfigMap，返回 201、200、204 时已生效；报告服务的 watch 5 秒内未同步到本次写入时返回 202：写入已保存但尚未生效，随后的报告请求可能仍使用旧模板（或对新建的模板返回 404），同步后生效。内置模板不可修改或删除（409），模板不合法时返回 400 与 `issues`。以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
 
 ## 部署
 

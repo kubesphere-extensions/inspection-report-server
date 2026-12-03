@@ -37,6 +37,9 @@ pub struct AppState {
     pub pdf: Arc<PdfRenderer>,
     /// Where custom templates are written; template writes fail without it.
     pub store: Option<Arc<dyn TemplateStore>>,
+    /// How long a template write waits for the watch to deliver it, such
+    /// as [`DELIVERY_TIMEOUT`].
+    pub delivery_timeout: Duration,
 }
 
 type Shared = Arc<AppState>;
@@ -470,41 +473,50 @@ async fn create_template(
     }
     compile(&state, &source)?;
     let stored = store.create(name, source).await?;
-    Ok((StatusCode::CREATED, Json(written(&state, stored).await)))
+    Ok(written(&state, stored, StatusCode::CREATED).await)
 }
 
-/// How long a write waits for the watch to deliver it.
-const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a write waits by default for the watch to deliver it.
+pub const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Waits until the registry took in a write, so the caller's next request
 /// sees it or something newer. The watch alone changes the registry, in
-/// order; a write applied here could undo a later change. When the watch
-/// lags beyond the timeout, the write still succeeded and shows up later.
-async fn delivered(state: &AppState, change: Change) {
-    if !state.registry.wait_for(&change, DELIVERY_TIMEOUT).await {
-        tracing::warn!(
-            ?change,
-            "the template watch has not delivered a write yet; it applies once it does"
-        );
+/// order; a write applied here could undo a later change. A write the watch
+/// has not delivered in time is stored but not in effect yet, and answers
+/// `202 Accepted` instead of `success`.
+async fn delivered(state: &AppState, change: Change, success: StatusCode) -> StatusCode {
+    if state
+        .registry
+        .wait_for(&change, state.delivery_timeout)
+        .await
+    {
+        return success;
     }
+    tracing::warn!(
+        ?change,
+        "the template watch has not delivered a write yet; it applies once it does"
+    );
+    StatusCode::ACCEPTED
 }
 
 /// Answers with the version written, once the registry has it.
-async fn written(state: &AppState, stored: CustomSource) -> TemplateDetail {
-    delivered(
-        state,
-        Change::Stored {
-            name: stored.name.clone(),
-            version: stored.version.clone(),
-        },
-    )
-    .await;
+async fn written(
+    state: &AppState,
+    stored: CustomSource,
+    success: StatusCode,
+) -> (StatusCode, Json<TemplateDetail>) {
+    let change = Change::Stored {
+        name: stored.name.clone(),
+        version: stored.version.clone(),
+    };
+    let status = delivered(state, change, success).await;
     let entry = state.registry.entry_of(stored);
     let default = state.registry.default_entry().name;
-    TemplateDetail {
+    let detail = TemplateDetail {
         summary: summary(&entry, &default),
         source: entry.source.clone(),
-    }
+    };
+    (status, Json(detail))
 }
 
 /// Checks and stores a new version of a custom template; its labels, such
@@ -513,12 +525,12 @@ async fn update_template(
     State(state): State<Shared>,
     Path(name): Path<String>,
     JsonBody(body): JsonBody<UpdateTemplateBody>,
-) -> Result<Json<TemplateDetail>> {
+) -> Result<(StatusCode, Json<TemplateDetail>)> {
     let store = store(&state)?;
     writable(&name)?;
     compile(&state, &body.source)?;
     let stored = store.update(name, body.source, body.version).await?;
-    Ok(Json(written(&state, stored).await))
+    Ok(written(&state, stored, StatusCode::OK).await)
 }
 
 /// Deletes a custom template. Reports that name it fail with 404 after.
@@ -528,9 +540,9 @@ async fn delete_template(
 ) -> Result<StatusCode> {
     let store = store(&state)?;
     writable(&name)?;
-    let uid = store.delete(name.clone()).await?;
-    delivered(&state, Change::Deleted { name, uid }).await;
-    Ok(StatusCode::NO_CONTENT)
+    let version = store.delete(name.clone()).await?;
+    let change = Change::Deleted { name, version };
+    Ok(delivered(&state, change, StatusCode::NO_CONTENT).await)
 }
 
 #[cfg(test)]
