@@ -1,7 +1,8 @@
 //! HTTP API, served under the configured base path. The frontend reads an
 //! inspection record from the Nexus inspection API and submits it here; the
-//! server reads no other service and authorizes nothing itself, as Nexus
-//! authenticates and authorizes every request it forwards.
+//! server reads no inspection data itself and authorizes nothing, as Nexus
+//! authenticates and authorizes every request it forwards. Custom templates
+//! are written to the template store with the server's own identity.
 
 use std::{sync::Arc, time::Duration};
 
@@ -24,8 +25,9 @@ use crate::{
     pdf::PdfRenderer,
     record::RecordInput,
     template::{
-        ReportTemplate,
-        registry::{Registry, Selection, TemplateEntry},
+        ReportTemplate, is_builtin_name,
+        registry::{Change, CustomSource, Registry, Selection, TemplateEntry},
+        store::{TemplateStore, is_valid_name},
     },
 };
 
@@ -33,6 +35,11 @@ pub struct AppState {
     pub engine: Arc<Engine>,
     pub registry: Arc<Registry>,
     pub pdf: Arc<PdfRenderer>,
+    /// Where custom templates are written; template writes fail without it.
+    pub store: Option<Arc<dyn TemplateStore>>,
+    /// How long a template write waits for the watch to deliver it, such
+    /// as [`DELIVERY_TIMEOUT`].
+    pub delivery_timeout: Duration,
 }
 
 type Shared = Arc<AppState>;
@@ -46,8 +53,13 @@ pub fn router(state: AppState, base_path: &str, max_body_bytes: usize) -> Router
         .route("/reports/export", post(export_report))
         .route("/contexts", post(create_context))
         .route("/previews", post(preview))
-        .route("/templates", get(list_templates))
-        .route("/templates/{name}", get(get_template))
+        .route("/templates", get(list_templates).post(create_template))
+        .route(
+            "/templates/{name}",
+            get(get_template)
+                .put(update_template)
+                .delete(delete_template),
+        )
         .layer(DefaultBodyLimit::max(max_body_bytes));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -129,6 +141,29 @@ pub struct PreviewBody {
     pub options: RenderOptions,
     /// The template to try, as YAML.
     pub source: String,
+}
+
+/// Body of `POST /templates`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateTemplateBody {
+    /// Template name, which names its ConfigMap: lowercase letters, digits,
+    /// `-` and `.`, at most 253 characters. Built-in names are taken.
+    pub name: String,
+    /// The template, as YAML.
+    pub source: String,
+}
+
+/// Body of `PUT /templates/{name}`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateTemplateBody {
+    /// The template, as YAML.
+    pub source: String,
+    /// The `version` the edit is based on, from `GET /templates/{name}`;
+    /// the update fails with 409 if the template has changed since. Unset
+    /// overwrites whatever is stored.
+    pub version: Option<String>,
 }
 
 /// The data context of a record, with the language and time zone checked.
@@ -277,18 +312,22 @@ async fn create_context(JsonBody(body): JsonBody<ContextBody>) -> Result<Json<Da
     Ok(Json(data_context(&body.record, &body.options)?))
 }
 
+/// Parses and checks a template a request submits.
+fn compile(state: &AppState, source: &str) -> Result<ReportTemplate> {
+    state
+        .registry
+        .compile(source)
+        .map_err(|issues| Error::InvalidTemplate {
+            message: format!("{} problem(s) found", issues.len()),
+            issues,
+        })
+}
+
 async fn preview(
     State(state): State<Shared>,
     JsonBody(body): JsonBody<PreviewBody>,
 ) -> Result<Json<ReportDocument>> {
-    let template =
-        state
-            .registry
-            .compile(&body.source)
-            .map_err(|issues| Error::InvalidTemplate {
-                message: format!("{} problem(s) found", issues.len()),
-                issues,
-            })?;
+    let template = compile(&state, &body.source)?;
     let context = data_context(&body.record, &body.options)?;
     let document = render(
         &state,
@@ -375,19 +414,135 @@ async fn list_templates(State(state): State<Shared>) -> Json<TemplateList> {
     })
 }
 
+fn detail(state: &AppState, name: &str) -> Result<TemplateDetail> {
+    let entry = state
+        .registry
+        .get(name)
+        .ok_or_else(|| Error::TemplateNotFound {
+            name: name.to_owned(),
+        })?;
+    let default = state.registry.default_entry().name;
+    Ok(TemplateDetail {
+        summary: summary(&entry, &default),
+        source: entry.source.clone(),
+    })
+}
+
 async fn get_template(
     State(state): State<Shared>,
     Path(name): Path<String>,
 ) -> Result<Json<TemplateDetail>> {
-    let entry = state
+    Ok(Json(detail(&state, &name)?))
+}
+
+fn store(state: &AppState) -> Result<&dyn TemplateStore> {
+    state.store.as_deref().ok_or(Error::NoTemplateStore)
+}
+
+/// Refuses writes to built-in templates; no template has a name that
+/// cannot name a ConfigMap.
+fn writable(name: &str) -> Result<()> {
+    if !is_valid_name(name) {
+        return Err(Error::TemplateNotFound {
+            name: name.to_owned(),
+        });
+    }
+    if is_builtin_name(name) {
+        return Err(Error::TemplateReadOnly {
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Checks and stores a new template, which renders as soon as this returns.
+async fn create_template(
+    State(state): State<Shared>,
+    JsonBody(body): JsonBody<CreateTemplateBody>,
+) -> Result<(StatusCode, Json<TemplateDetail>)> {
+    let store = store(&state)?;
+    let CreateTemplateBody { name, source } = body;
+    if !is_valid_name(&name) {
+        return Err(Error::bad_request(format!(
+            "invalid template name {name:?}: use 1 to 253 lowercase letters, digits, '-' or '.', \
+             starting and ending with a letter or digit"
+        )));
+    }
+    if is_builtin_name(&name) {
+        return Err(Error::TemplateExists { name });
+    }
+    compile(&state, &source)?;
+    let stored = store.create(name, source).await?;
+    Ok(written(&state, stored, StatusCode::CREATED).await)
+}
+
+/// How long a write waits by default for the watch to deliver it.
+pub const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Waits until the registry took in a write, so the caller's next request
+/// sees it or something newer. The watch alone changes the registry, in
+/// order; a write applied here could undo a later change. A write the watch
+/// has not delivered in time is stored but not in effect yet, and answers
+/// `202 Accepted` instead of `success`.
+async fn delivered(state: &AppState, change: Change, success: StatusCode) -> StatusCode {
+    if state
         .registry
-        .get(&name)
-        .ok_or_else(|| Error::TemplateNotFound { name: name.clone() })?;
+        .wait_for(&change, state.delivery_timeout)
+        .await
+    {
+        return success;
+    }
+    tracing::warn!(
+        ?change,
+        "the template watch has not delivered a write yet; it applies once it does"
+    );
+    StatusCode::ACCEPTED
+}
+
+/// Answers with the version written, once the registry has it.
+async fn written(
+    state: &AppState,
+    stored: CustomSource,
+    success: StatusCode,
+) -> (StatusCode, Json<TemplateDetail>) {
+    let change = Change::Stored {
+        name: stored.name.clone(),
+        version: stored.version.clone(),
+    };
+    let status = delivered(state, change, success).await;
+    let entry = state.registry.entry_of(stored);
     let default = state.registry.default_entry().name;
-    Ok(Json(TemplateDetail {
+    let detail = TemplateDetail {
         summary: summary(&entry, &default),
         source: entry.source.clone(),
-    }))
+    };
+    (status, Json(detail))
+}
+
+/// Checks and stores a new version of a custom template; its labels, such
+/// as the default label, stay.
+async fn update_template(
+    State(state): State<Shared>,
+    Path(name): Path<String>,
+    JsonBody(body): JsonBody<UpdateTemplateBody>,
+) -> Result<(StatusCode, Json<TemplateDetail>)> {
+    let store = store(&state)?;
+    writable(&name)?;
+    compile(&state, &body.source)?;
+    let stored = store.update(name, body.source, body.version).await?;
+    Ok(written(&state, stored, StatusCode::OK).await)
+}
+
+/// Deletes a custom template. Reports that name it fail with 404 after.
+async fn delete_template(
+    State(state): State<Shared>,
+    Path(name): Path<String>,
+) -> Result<StatusCode> {
+    let store = store(&state)?;
+    writable(&name)?;
+    let version = store.delete(name.clone()).await?;
+    let change = Change::Deleted { name, version };
+    Ok(delivered(&state, change, StatusCode::NO_CONTENT).await)
 }
 
 #[cfg(test)]

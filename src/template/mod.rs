@@ -4,6 +4,7 @@
 //! authors.
 
 pub mod registry;
+pub mod store;
 
 use std::collections::BTreeMap;
 
@@ -20,6 +21,13 @@ pub const BUILTIN_TEMPLATES: [(&str, &str); 2] = [
     ("generic", include_str!("builtin/generic.yaml")),
     ("customized", include_str!("builtin/customized.yaml")),
 ];
+
+/// Whether `name` is taken by a built-in template.
+pub fn is_builtin_name(name: &str) -> bool {
+    BUILTIN_TEMPLATES
+        .iter()
+        .any(|(builtin, _)| *builtin == name)
+}
 
 /// The template used when nothing else is configured.
 pub const FALLBACK_TEMPLATE: &str = "generic";

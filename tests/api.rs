@@ -1,20 +1,28 @@
 //! The HTTP API end to end, with records submitted as the frontend does.
 
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 use axum::{
     Router,
     body::Body,
     http::{Request, StatusCode, header},
 };
+use futures::future::BoxFuture;
 use http_body_util::BodyExt;
 use inspection_report_server::{
     config::DEFAULT_BASE_PATH,
     engine::{Engine, Limits},
+    error::{Error, Result},
     pdf::PdfRenderer,
     record::PLAN_NAME_LABEL,
-    server::{AppState, router},
-    template::registry::{CustomSource, Registry},
+    server::{AppState, DELIVERY_TIMEOUT, router},
+    template::{
+        registry::{CustomSource, Registry},
+        store::TemplateStore,
+    },
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -31,21 +39,223 @@ fn app() -> Router {
 }
 
 fn app_with(limits: Limits, max_body_bytes: usize) -> Router {
+    app_with_store(limits, max_body_bytes, |registry| {
+        Some(Arc::new(MemoryStore::new(registry, Watch::InOrder)))
+    })
+}
+
+/// An app whose template store `store` makes, given the registry.
+fn app_with_store(
+    limits: Limits,
+    max_body_bytes: usize,
+    store: impl FnOnce(Arc<Registry>) -> Option<Arc<dyn TemplateStore>>,
+) -> Router {
     let engine = Arc::new(Engine::new(limits));
     let registry = Arc::new(Registry::new(engine.clone(), 1 << 20).unwrap());
-    registry.apply(CustomSource {
-        name: "custom".into(),
-        source: Some(CUSTOM.into()),
-        version: "7".into(),
-        default_label: false,
-    });
+    registry.apply(custom_template("7", CUSTOM));
     registry.set_ready();
+    let store = store(registry.clone());
     let state = AppState {
         engine,
         registry,
         pdf: Arc::new(PdfRenderer::new(&[], 1 << 20)),
+        store,
+        delivery_timeout: DELIVERY_TIMEOUT,
     };
     router(state, DEFAULT_BASE_PATH, max_body_bytes)
+}
+
+/// The `custom` template at `version`, which every app starts with at 7.
+fn custom_template(version: &str, source: &str) -> CustomSource {
+    CustomSource {
+        name: "custom".into(),
+        source: Some(source.into()),
+        version: version.into(),
+        default_label: false,
+        uid: Some("uid-custom".into()),
+    }
+}
+
+/// How the watch of a [`MemoryStore`] delivers its writes to the registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Watch {
+    /// Each write as it is stored.
+    InOrder,
+    /// Each write, then a later change of the same template that another
+    /// client made before the write's response.
+    ThenLaterChange,
+    /// Older changes still in the stream, then each write, well after the
+    /// write's response.
+    Lagging,
+    /// Nothing, as when the watch is reconnecting.
+    Stalled,
+}
+
+/// Templates in memory, as ConfigMaps would hold them, starting with the
+/// `custom` template the registry has, delivered to the registry as the
+/// ConfigMap watch would.
+struct MemoryStore {
+    registry: Arc<Registry>,
+    watch: Watch,
+    templates: Mutex<BTreeMap<String, CustomSource>>,
+    next_version: Mutex<u64>,
+}
+
+/// A change the watch delivers.
+#[derive(Clone)]
+enum Event {
+    Apply(CustomSource),
+    Delete(String, String),
+}
+
+impl MemoryStore {
+    fn new(registry: Arc<Registry>, watch: Watch) -> Self {
+        Self {
+            registry,
+            watch,
+            templates: Mutex::new(BTreeMap::from([(
+                "custom".to_owned(),
+                custom_template("7", CUSTOM),
+            )])),
+            next_version: Mutex::new(8),
+        }
+    }
+
+    fn version(&self) -> String {
+        let mut next = self.next_version.lock().unwrap();
+        *next += 1;
+        (*next - 1).to_string()
+    }
+
+    fn deliver(registry: &Registry, event: Event) {
+        match event {
+            Event::Apply(item) => registry.apply(item),
+            Event::Delete(name, uid) => registry.remove(&name, Some(&uid)),
+        }
+    }
+
+    /// Delivers a write as `watch` says; `older` is a change that came
+    /// before it, `later` one another client made right after it.
+    fn written(&self, write: Event, older: Event, later: impl FnOnce() -> Event) {
+        match self.watch {
+            Watch::InOrder => Self::deliver(&self.registry, write),
+            Watch::ThenLaterChange => {
+                Self::deliver(&self.registry, write);
+                // Another client's change is stored too.
+                let later = later();
+                let mut templates = self.templates.lock().unwrap();
+                match &later {
+                    Event::Apply(item) => {
+                        templates.insert(item.name.clone(), item.clone());
+                    }
+                    Event::Delete(name, _) => {
+                        templates.remove(name);
+                    }
+                }
+                drop(templates);
+                Self::deliver(&self.registry, later);
+            }
+            Watch::Stalled => {}
+            Watch::Lagging => {
+                let registry = self.registry.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    Self::deliver(&registry, older);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    Self::deliver(&registry, write);
+                });
+            }
+        }
+    }
+
+    /// What another client wrote over `item`.
+    fn other(item: &CustomSource, version: String) -> CustomSource {
+        CustomSource {
+            source: Some(CUSTOM.replace("Custom", "Other")),
+            version,
+            ..item.clone()
+        }
+    }
+}
+
+impl TemplateStore for MemoryStore {
+    fn create(&self, name: String, source: String) -> BoxFuture<'_, Result<CustomSource>> {
+        Box::pin(async move {
+            let item = {
+                let mut templates = self.templates.lock().unwrap();
+                if templates.contains_key(&name) {
+                    return Err(Error::TemplateExists { name });
+                }
+                let version = self.version();
+                let item = CustomSource {
+                    name: name.clone(),
+                    source: Some(source),
+                    uid: Some(format!("uid-{name}-{version}")),
+                    version,
+                    default_label: false,
+                };
+                templates.insert(name.clone(), item.clone());
+                item
+            };
+            let uid = item.uid.clone().unwrap();
+            // Another client deletes it right away.
+            let deleted = Event::Delete(name.clone(), uid.clone());
+            let older = Event::Delete(name, "uid-before".into());
+            self.written(Event::Apply(item.clone()), older, || deleted);
+            Ok(item)
+        })
+    }
+
+    fn update(
+        &self,
+        name: String,
+        source: String,
+        version: Option<String>,
+    ) -> BoxFuture<'_, Result<CustomSource>> {
+        Box::pin(async move {
+            let (item, previous) = {
+                let mut templates = self.templates.lock().unwrap();
+                let Some(item) = templates.get_mut(&name) else {
+                    return Err(Error::TemplateNotFound { name });
+                };
+                if version.is_some_and(|version| version != item.version) {
+                    return Err(Error::TemplateConflict { name });
+                }
+                let previous = item.clone();
+                item.version = self.version();
+                item.source = Some(source);
+                (item.clone(), previous)
+            };
+            self.written(
+                Event::Apply(item.clone()),
+                Event::Apply(Self::other(&previous, previous.version.clone())),
+                || Event::Apply(Self::other(&item, self.version())),
+            );
+            Ok(item)
+        })
+    }
+
+    fn delete(&self, name: String) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move {
+            let Some(item) = self.templates.lock().unwrap().remove(&name) else {
+                return Err(Error::TemplateNotFound { name });
+            };
+            let uid = item.uid.clone().unwrap();
+            // Another client creates it again right away.
+            let version = item.version.clone();
+            self.written(
+                Event::Delete(name, uid.clone()),
+                Event::Apply(item.clone()),
+                || {
+                    Event::Apply(CustomSource {
+                        uid: Some(format!("{uid}-again")),
+                        ..Self::other(&item, self.version())
+                    })
+                },
+            );
+            Ok(version)
+        })
+    }
 }
 
 /// A record as the Nexus inspection API returns it, with one healthy `host`
@@ -452,4 +662,299 @@ async fn serves_contexts_templates_and_previews() {
     let document = json_of(&body);
     assert_eq!(document["template"]["name"], "preview");
     assert_eq!(document["title"], "Custom t");
+}
+
+#[tokio::test]
+async fn creates_updates_and_deletes_templates() {
+    let app = app();
+    let source = CUSTOM.replace("Custom", "Mine");
+
+    let (status, body, _) = call(
+        &app,
+        "POST",
+        &api("/templates"),
+        Some(json!({ "name": "mine", "source": source })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created = json_of(&body);
+    assert_eq!(created["name"], "mine");
+    assert_eq!(created["builtin"], false);
+    assert_eq!(created["status"], "ready");
+    assert_eq!(created["source"], source.as_str());
+    let version = created["version"].as_str().unwrap().to_owned();
+
+    // The new template renders right away.
+    let (status, body, _) = call(
+        &app,
+        "POST",
+        &api("/reports"),
+        Some(with(
+            record("t", "Succeeded"),
+            json!({ "template": "mine" }),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_of(&body)["title"], "Mine t");
+
+    for (name, expected) in [
+        ("mine", StatusCode::CONFLICT),
+        ("generic", StatusCode::CONFLICT),
+        ("Mine", StatusCode::BAD_REQUEST),
+        ("a/b", StatusCode::BAD_REQUEST),
+        ("", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, body, _) = call(
+            &app,
+            "POST",
+            &api("/templates"),
+            Some(json!({ "name": name, "source": CUSTOM })),
+        )
+        .await;
+        assert_eq!(status, expected, "{name:?}");
+        assert!(json_of(&body)["message"].is_string());
+    }
+
+    // Invalid templates are refused with their issues, and nothing is stored.
+    let broken = "schemaVersion: 1\ndefaultLanguage: zh\ntitle: \"{{ oops\"\nblocks: []\n";
+    let (status, body, _) = call(
+        &app,
+        "POST",
+        &api("/templates"),
+        Some(json!({ "name": "broken", "source": broken })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_of(&body)["issues"][0]["path"], "title");
+    let (status, _, _) = call(&app, "GET", &api("/templates/broken"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body, _) = call(
+        &app,
+        "PUT",
+        &api("/templates/mine"),
+        Some(json!({ "source": broken, "version": version })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_of(&body)["issues"][0]["path"], "title");
+
+    let updated_source = CUSTOM.replace("Custom", "Updated");
+    let (status, body, _) = call(
+        &app,
+        "PUT",
+        &api("/templates/mine"),
+        Some(json!({ "source": updated_source, "version": version })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let updated = json_of(&body);
+    assert_eq!(updated["source"], updated_source.as_str());
+    assert_ne!(updated["version"], version.as_str());
+
+    // An edit based on an older version is refused.
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        &api("/templates/mine"),
+        Some(json!({ "source": CUSTOM, "version": version })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, body, _) = call(&app, "GET", &api("/templates/mine"), None).await;
+    assert_eq!(json_of(&body)["source"], updated_source.as_str());
+
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        &api("/templates/mine"),
+        Some(json!({ "source": CUSTOM, "versoin": "1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    for (method, name, expected) in [
+        ("PUT", "generic", StatusCode::CONFLICT),
+        ("PUT", "missing", StatusCode::NOT_FOUND),
+        ("DELETE", "customized", StatusCode::CONFLICT),
+        ("DELETE", "missing", StatusCode::NOT_FOUND),
+    ] {
+        let body = (method == "PUT").then(|| json!({ "source": CUSTOM }));
+        let (status, _, _) = call(&app, method, &api(&format!("/templates/{name}")), body).await;
+        assert_eq!(status, expected, "{method} {name}");
+    }
+
+    let (status, body, _) = call(&app, "DELETE", &api("/templates/mine"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(body.is_empty());
+    let (status, _, _) = call(&app, "GET", &api("/templates/mine"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        &api("/reports"),
+        Some(with(
+            record("t", "Succeeded"),
+            json!({ "template": "mine" }),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn refuses_template_writes_without_a_store() {
+    let app = app_with_store(Limits::default(), 1 << 20, |_| None);
+    for (method, path, body) in [
+        (
+            "POST",
+            "/templates",
+            Some(json!({ "name": "mine", "source": CUSTOM })),
+        ),
+        (
+            "PUT",
+            "/templates/custom",
+            Some(json!({ "source": CUSTOM })),
+        ),
+        ("DELETE", "/templates/custom", None),
+    ] {
+        let (status, body, _) = call(&app, method, &api(path), body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {path}");
+        assert_eq!(
+            json_of(&body)["message"],
+            "this server does not store report templates"
+        );
+    }
+    let (status, _, _) = call(&app, "GET", &api("/templates/custom"), None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+fn app_watching(watch: Watch) -> Router {
+    app_with_store(Limits::default(), 1 << 20, move |registry| {
+        Some(Arc::new(MemoryStore::new(registry, watch)))
+    })
+}
+
+#[tokio::test]
+async fn writes_the_watch_has_not_delivered_are_accepted() {
+    let engine = Arc::new(Engine::new(Limits::default()));
+    let registry = Arc::new(Registry::new(engine.clone(), 1 << 20).unwrap());
+    registry.apply(custom_template("7", CUSTOM));
+    registry.set_ready();
+    let state = AppState {
+        engine,
+        registry: registry.clone(),
+        pdf: Arc::new(PdfRenderer::new(&[], 1 << 20)),
+        store: Some(Arc::new(MemoryStore::new(registry, Watch::Stalled))),
+        delivery_timeout: std::time::Duration::from_millis(20),
+    };
+    let app = router(state, DEFAULT_BASE_PATH, 1 << 20);
+
+    // Stored, not in effect yet: 202 with what was stored.
+    let (status, body, _) = call(
+        &app,
+        "POST",
+        &api("/templates"),
+        Some(json!({ "name": "mine", "source": CUSTOM })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(json_of(&body)["name"], "mine");
+    assert_eq!(version_of(&app, "mine").await, None);
+
+    let (status, body, _) = call(
+        &app,
+        "PUT",
+        &api("/templates/custom"),
+        Some(json!({ "source": CUSTOM, "version": "7" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_ne!(json_of(&body)["version"], "7");
+    assert_eq!(version_of(&app, "custom").await, Some(json!("7")));
+
+    let (status, _, _) = call(&app, "DELETE", &api("/templates/custom"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+}
+
+/// Version of template `name` the app has, `None` when it has none.
+async fn version_of(app: &Router, name: &str) -> Option<Value> {
+    let (status, body, _) = call(app, "GET", &api(&format!("/templates/{name}")), None).await;
+    (status == StatusCode::OK).then(|| json_of(&body)["version"].clone())
+}
+
+#[tokio::test]
+async fn writes_never_undo_later_changes() {
+    let app = app_watching(Watch::ThenLaterChange);
+    let source = CUSTOM.replace("Custom", "Mine");
+    let (status, body, _) = call(
+        &app,
+        "PUT",
+        &api("/templates/custom"),
+        Some(json!({ "source": source })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // The response describes the write; the app keeps the later change.
+    assert_eq!(json_of(&body)["version"], "8");
+    assert_eq!(json_of(&body)["source"], source.as_str());
+    assert_eq!(version_of(&app, "custom").await, Some(json!("9")));
+
+    // Created, then deleted by someone else before the response: it stays
+    // deleted.
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        &api("/templates"),
+        Some(json!({ "name": "mine", "source": CUSTOM })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(version_of(&app, "mine").await, None);
+
+    // Deleted, then created again by someone else: the new one stays.
+    let (status, _, _) = call(&app, "DELETE", &api("/templates/custom"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(version_of(&app, "custom").await, Some(json!("11")));
+}
+
+#[tokio::test]
+async fn writes_answer_once_a_lagging_watch_delivered_them() {
+    let app = app_watching(Watch::Lagging);
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        &api("/templates/custom"),
+        Some(json!({ "source": CUSTOM })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Not the older change the watch delivered first.
+    assert_eq!(version_of(&app, "custom").await, Some(json!("8")));
+
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        &api("/templates"),
+        Some(json!({ "name": "mine", "source": CUSTOM })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(version_of(&app, "mine").await, Some(json!("9")));
+
+    let (status, _, _) = call(&app, "DELETE", &api("/templates/custom"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(version_of(&app, "custom").await, None);
+}
+
+#[tokio::test]
+async fn writes_to_names_no_template_can_have_find_nothing() {
+    let app = app();
+    for name in ["a%2Fb", "foo%20bar", "..", "Custom"] {
+        let path = api(&format!("/templates/{name}"));
+        let (status, _, _) = call(&app, "PUT", &path, Some(json!({ "source": CUSTOM }))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "PUT {name}");
+        let (status, _, _) = call(&app, "DELETE", &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "DELETE {name}");
+    }
 }

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of `PUT /templates/{name}`.",
+  "properties": {
+    "source": {
+      "description": "The template, as YAML.",
+      "type": "string"
+    },
+    "version": {
+      "description": "The `version` the edit is based on, from `GET /templates/{name}`;\nthe update fails with 409 if the template has changed since. Unset\noverwrites whatever is stored.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "source"
+  ],
+  "title": "UpdateTemplateBody",
+  "type": "object"
+}

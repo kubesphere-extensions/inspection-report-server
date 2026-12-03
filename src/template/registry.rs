@@ -1,13 +1,19 @@
 //! The templates the server knows: built-in ones compiled into the binary
 //! and custom ones read from labeled ConfigMaps. A custom template that
 //! fails to load keeps its last good version.
+//!
+//! Only the watch changes custom templates, in the order Kubernetes made
+//! the changes. Template writes wait until the watch delivered them
+//! instead of changing the registry themselves, so a write can never undo
+//! a later change.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, VecDeque},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use arc_swap::ArcSwap;
@@ -19,7 +25,7 @@ use kube::{
 };
 use serde::Serialize;
 
-use super::{BUILTIN_TEMPLATES, FALLBACK_TEMPLATE, ReportTemplate, parse};
+use super::{BUILTIN_TEMPLATES, FALLBACK_TEMPLATE, ReportTemplate, is_builtin_name, parse};
 use crate::{
     document::TemplateRef,
     engine::Engine,
@@ -50,6 +56,9 @@ pub struct TemplateEntry {
     pub loaded: Option<(Arc<ReportTemplate>, String)>,
     /// Why the last read failed.
     pub issues: Vec<TemplateIssue>,
+    /// UID of the ConfigMap.
+    #[serde(skip)]
+    pub uid: Option<String>,
 }
 
 impl TemplateEntry {
@@ -78,10 +87,17 @@ pub struct CustomSource {
     pub source: Option<String>,
     pub version: String,
     pub default_label: bool,
+    /// UID of the ConfigMap, which identifies its deletion.
+    pub uid: Option<String>,
 }
 
 impl CustomSource {
+    /// The template a ConfigMap holds; none for a ConfigMap being deleted,
+    /// which finalizers may keep for a while after the delete succeeded.
     pub fn from_config_map(config_map: &ConfigMap) -> Option<Self> {
+        if config_map.metadata.deletion_timestamp.is_some() {
+            return None;
+        }
         let name = config_map.metadata.name.clone()?;
         let labels = config_map.metadata.labels.clone().unwrap_or_default();
         Some(Self {
@@ -98,6 +114,7 @@ impl CustomSource {
             default_label: labels
                 .get(DEFAULT_LABEL)
                 .is_some_and(|value| value == "true"),
+            uid: config_map.metadata.uid.clone(),
         })
     }
 }
@@ -109,11 +126,30 @@ pub struct Selection {
     pub reference: TemplateRef,
 }
 
+/// A change of a custom template the registry took in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// A version of a template; resource versions name one write.
+    Stored { name: String, version: String },
+    /// The removal of a template the registry last had at `version`. A
+    /// delete with that version as its precondition removes exactly it;
+    /// other removals of the same ConfigMap, such as dropping the label,
+    /// happen at other versions.
+    Deleted { name: String, version: String },
+}
+
+/// How many recent changes writes can wait for.
+const RECENT_CHANGES: usize = 1024;
+
 pub struct Registry {
     engine: Arc<Engine>,
     max_bytes: usize,
     entries: ArcSwap<BTreeMap<String, TemplateEntry>>,
     ready: AtomicBool,
+    /// Recent changes, oldest first.
+    recent: Mutex<VecDeque<Change>>,
+    /// Counts changes, to wake writes that wait for one.
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl Registry {
@@ -124,6 +160,8 @@ impl Registry {
             max_bytes,
             entries: ArcSwap::from_pointee(BTreeMap::new()),
             ready: AtomicBool::new(false),
+            recent: Mutex::new(VecDeque::new()),
+            changes: tokio::sync::watch::Sender::new(0),
         };
         let mut entries = BTreeMap::new();
         for (name, source) in BUILTIN_TEMPLATES {
@@ -143,6 +181,7 @@ impl Registry {
                     source: source.to_owned(),
                     loaded: Some((Arc::new(template), version)),
                     issues: Vec::new(),
+                    uid: None,
                 },
             );
         }
@@ -178,9 +217,7 @@ impl Registry {
     }
 
     fn is_builtin(name: &str) -> bool {
-        let reserved = BUILTIN_TEMPLATES
-            .iter()
-            .any(|(builtin, _)| *builtin == name);
+        let reserved = is_builtin_name(name);
         if reserved {
             tracing::warn!(template = %name, "a ConfigMap takes the name of a built-in template and is ignored");
         }
@@ -196,6 +233,7 @@ impl Registry {
             source: item.source.clone().unwrap_or_default(),
             loaded: previous.and_then(|previous| previous.loaded.clone()),
             issues: Vec::new(),
+            uid: item.uid.clone(),
         };
         let Some(source) = item.source else {
             entry.issues.push(TemplateIssue {
@@ -219,22 +257,101 @@ impl Registry {
         if Self::is_builtin(&item.name) {
             return;
         }
+        let mut replaced = None;
         self.entries.rcu(|entries| {
             let mut entries = BTreeMap::clone(entries);
-            let entry = self.custom_entry(item.clone(), entries.get(&item.name));
+            let previous = entries.get(&item.name).filter(|entry| !entry.builtin);
+            // A new ConfigMap of the same name: the old one was deleted.
+            replaced = previous
+                .filter(|entry| !same_object(entry, &item))
+                .map(deleted);
+            let previous = previous.filter(|entry| same_object(entry, &item));
+            let entry = self.custom_entry(item.clone(), previous);
             entries.insert(item.name.clone(), entry);
             entries
         });
+        self.took_in(replaced.into_iter().chain([Change::Stored {
+            name: item.name,
+            version: item.version,
+        }]));
     }
 
-    pub fn remove(&self, name: &str) {
+    /// The entry `item` would make, without storing it.
+    pub fn entry_of(&self, item: CustomSource) -> TemplateEntry {
+        self.custom_entry(item, None)
+    }
+
+    /// Removes a custom template whose ConfigMap, with UID `uid`, was
+    /// deleted.
+    pub fn remove(&self, name: &str, uid: Option<&str>) {
+        let mut removed = None;
         self.entries.rcu(|entries| {
             let mut entries = BTreeMap::clone(entries);
-            if entries.get(name).is_some_and(|entry| !entry.builtin) {
+            removed = entries
+                .get(name)
+                .filter(|entry| {
+                    !entry.builtin
+                        && match (entry.uid.as_deref(), uid) {
+                            (Some(current), Some(uid)) => current == uid,
+                            _ => true,
+                        }
+                })
+                .map(deleted);
+            if removed.is_some() {
                 entries.remove(name);
             }
             entries
         });
+        self.took_in(removed);
+    }
+
+    /// Records changes the registry took in and wakes the writes waiting.
+    fn took_in(&self, changes: impl IntoIterator<Item = Change>) {
+        let mut recent = self.recent.lock().expect("recent changes lock");
+        for change in changes {
+            if recent.len() == RECENT_CHANGES {
+                recent.pop_front();
+            }
+            recent.push_back(change);
+        }
+        drop(recent);
+        self.changes
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Waits until the registry took in `change`, for at most `timeout`.
+    /// Everything the registry holds afterwards is at least as new.
+    pub async fn wait_for(&self, change: &Change, timeout: Duration) -> bool {
+        let mut changes = self.changes.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.took(change) {
+                return true;
+            }
+            match tokio::time::timeout_at(deadline, changes.changed()).await {
+                Ok(Ok(())) => {}
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether the registry took in `change`. A template that is at the
+    /// version is one, whether or not the record has aged out: writes that
+    /// change nothing keep the version and bring no event.
+    fn took(&self, change: &Change) -> bool {
+        if let Change::Stored { name, version } = change
+            && self
+                .entries
+                .load()
+                .get(name)
+                .is_some_and(|entry| !entry.builtin && entry.version == *version)
+        {
+            return true;
+        }
+        self.recent
+            .lock()
+            .expect("recent changes lock")
+            .contains(change)
     }
 
     /// Replaces every custom template, as a fresh watch lists them.
@@ -243,19 +360,39 @@ impl Registry {
             .into_iter()
             .filter(|item| !Self::is_builtin(&item.name))
             .collect();
-        let names: BTreeSet<String> = items.iter().map(|item| item.name.clone()).collect();
+        let listed: BTreeMap<&str, &CustomSource> = items
+            .iter()
+            .map(|item| (item.name.as_str(), item))
+            .collect();
+        let mut removed = Vec::new();
         self.entries.rcu(|entries| {
+            // Gone from the list, or listed as a new ConfigMap of the name.
+            let previous = |entry: &TemplateEntry| {
+                listed
+                    .get(entry.name.as_str())
+                    .is_some_and(|item| same_object(entry, item))
+            };
+            removed = entries
+                .values()
+                .filter(|entry| !entry.builtin && !previous(entry))
+                .map(deleted)
+                .collect();
             let mut next: BTreeMap<String, TemplateEntry> = entries
                 .iter()
-                .filter(|(name, entry)| entry.builtin || names.contains(*name))
+                .filter(|(_, entry)| entry.builtin)
                 .map(|(name, entry)| (name.clone(), entry.clone()))
                 .collect();
             for item in &items {
-                let entry = self.custom_entry(item.clone(), entries.get(&item.name));
-                next.insert(item.name.clone(), entry);
+                let previous = entries.get(&item.name).filter(|entry| previous(entry));
+                next.insert(item.name.clone(), self.custom_entry(item.clone(), previous));
             }
             next
         });
+        let stored = items.iter().map(|item| Change::Stored {
+            name: item.name.clone(),
+            version: item.version.clone(),
+        });
+        self.took_in(removed.into_iter().chain(stored));
     }
 
     /// The platform default: the first loadable custom template with the
@@ -296,6 +433,23 @@ impl Registry {
     }
 }
 
+/// Whether a custom entry and a listed template are one ConfigMap, as far
+/// as their UIDs tell.
+fn same_object(entry: &TemplateEntry, item: &CustomSource) -> bool {
+    match (&entry.uid, &item.uid) {
+        (Some(entry), Some(item)) => entry == item,
+        _ => true,
+    }
+}
+
+/// The removal of `entry`.
+fn deleted(entry: &TemplateEntry) -> Change {
+    Change::Deleted {
+        name: entry.name.clone(),
+        version: entry.version.clone(),
+    }
+}
+
 fn selection(entry: TemplateEntry) -> Selection {
     let template = entry
         .template()
@@ -327,11 +481,14 @@ pub async fn watch(client: Client, namespace: String, registry: Arc<Registry>) {
             Ok(watcher::Event::Apply(config_map)) => {
                 if let Some(item) = CustomSource::from_config_map(&config_map) {
                     registry.apply(item);
+                } else if let Some(name) = config_map.metadata.name.as_deref() {
+                    // Being deleted: gone for reports already.
+                    registry.remove(name, config_map.metadata.uid.as_deref());
                 }
             }
             Ok(watcher::Event::Delete(config_map)) => {
                 if let Some(name) = config_map.metadata.name.as_deref() {
-                    registry.remove(name);
+                    registry.remove(name, config_map.metadata.uid.as_deref());
                 }
             }
             Err(error) => {
@@ -361,6 +518,7 @@ mod tests {
             source: source.map(str::to_owned),
             version: version.into(),
             default_label,
+            uid: None,
         }
     }
 
@@ -391,7 +549,7 @@ mod tests {
         assert_eq!(entry.loaded_version(), Some("1"));
         assert_eq!(registry.default_entry().name, "mine");
 
-        registry.remove("mine");
+        registry.remove("mine", None);
         assert!(registry.get("mine").is_none());
         assert_eq!(registry.default_entry().name, "generic");
     }
@@ -405,6 +563,121 @@ mod tests {
         ]);
         assert!(registry.get("generic").unwrap().builtin);
         assert!(registry.get("empty").unwrap().template().is_none());
+    }
+
+    fn object(name: &str, version: &str, uid: &str) -> CustomSource {
+        CustomSource {
+            uid: Some(uid.into()),
+            ..custom(name, Some(VALID), version, false)
+        }
+    }
+
+    fn stored(name: &str, version: &str) -> Change {
+        Change::Stored {
+            name: name.into(),
+            version: version.into(),
+        }
+    }
+
+    fn deleted(name: &str, version: &str) -> Change {
+        Change::Deleted {
+            name: name.into(),
+            version: version.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn waits_for_changes_the_watch_delivers() {
+        let registry = Arc::new(registry());
+        let wait = Duration::from_millis(50);
+        assert!(!registry.wait_for(&stored("mine", "1"), wait).await);
+
+        let watch = registry.clone();
+        let delivery = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            watch.apply(object("mine", "1", "u1"));
+        });
+        assert!(
+            registry
+                .wait_for(&stored("mine", "1"), Duration::from_secs(5))
+                .await
+        );
+        delivery.await.unwrap();
+
+        // Dropping the label and adding it back removes the template at
+        // version 1; a delete at version 2 waits for its own removal.
+        registry.remove("mine", Some("u1"));
+        registry.apply(object("mine", "2", "u1"));
+        assert!(registry.wait_for(&deleted("mine", "1"), wait).await);
+        assert!(!registry.wait_for(&deleted("mine", "2"), wait).await);
+        registry.remove("mine", Some("u1"));
+        assert!(registry.wait_for(&deleted("mine", "2"), wait).await);
+        assert!(registry.get("mine").is_none());
+    }
+
+    #[tokio::test]
+    async fn finds_writes_that_kept_the_version() {
+        let registry = registry();
+        registry.apply(object("mine", "1", "u1"));
+        // Push the record out, as changes of other templates would.
+        for version in 0..RECENT_CHANGES {
+            registry.apply(object("other", &version.to_string(), "u2"));
+        }
+        assert!(
+            !registry
+                .recent
+                .lock()
+                .unwrap()
+                .contains(&stored("mine", "1"))
+        );
+        // Saving it unchanged answers version 1 again, with no event.
+        assert!(
+            registry
+                .wait_for(&stored("mine", "1"), Duration::ZERO)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn tells_config_maps_of_one_name_apart() {
+        let registry = registry();
+        let wait = Duration::from_millis(50);
+        registry.apply(object("mine", "1", "u1"));
+        let broken = CustomSource {
+            source: Some("schemaVersion: 1\ntitle: [broken".into()),
+            ..object("mine", "3", "u2")
+        };
+
+        // Deleted and created again while the watch was away.
+        registry.replace(vec![broken.clone()]);
+        assert!(registry.wait_for(&deleted("mine", "1"), wait).await);
+        let entry = registry.get("mine").unwrap();
+        assert!(entry.template().is_none(), "keeps nothing of the old one");
+
+        // The same, seen by the watch without the deletion.
+        registry.apply(object("mine", "4", "u3"));
+        assert!(registry.wait_for(&deleted("mine", "3"), wait).await);
+        registry.apply(CustomSource {
+            uid: Some("u4".into()),
+            ..broken
+        });
+        assert!(registry.get("mine").unwrap().template().is_none());
+
+        // A deletion of an older ConfigMap leaves the current one alone.
+        registry.remove("mine", Some("u3"));
+        assert!(registry.get("mine").is_some());
+    }
+
+    #[test]
+    fn skips_config_maps_being_deleted() {
+        let mut config_map = ConfigMap::default();
+        config_map.metadata.name = Some("mine".into());
+        assert!(CustomSource::from_config_map(&config_map).is_some());
+        config_map.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+            ));
+        assert!(CustomSource::from_config_map(&config_map).is_none());
     }
 
     #[test]

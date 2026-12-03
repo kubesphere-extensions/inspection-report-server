@@ -16,6 +16,7 @@ resources:
   - rbac.yaml
   - service.yaml
   - deployment.yaml
+  - networkpolicy.yaml
   - apiservice.yaml
   - entry.yaml
 images:

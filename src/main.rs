@@ -5,8 +5,11 @@ use inspection_report_server::{
     engine::Engine,
     error::{Error, Result},
     pdf::PdfRenderer,
-    server::{AppState, router},
-    template::registry::{CustomSource, Registry, watch},
+    server::{AppState, DELIVERY_TIMEOUT, router},
+    template::{
+        registry::{CustomSource, Registry, watch},
+        store::{ConfigMapStore, TemplateStore},
+    },
 };
 use tracing_subscriber::EnvFilter;
 
@@ -22,6 +25,8 @@ async fn main() -> Result<()> {
 
     let engine = Arc::new(Engine::new(config.render.limits()));
     let registry = Arc::new(Registry::new(engine.clone(), config.templates.max_bytes)?);
+    // Templates read from a directory or not at all cannot be written.
+    let mut store: Option<Arc<dyn TemplateStore>> = None;
     if let Some(dir) = &config.templates.dir {
         registry.replace(read_dir_templates(dir)?);
         registry.set_ready();
@@ -34,6 +39,7 @@ async fn main() -> Result<()> {
             .namespace
             .clone()
             .unwrap_or_else(|| client.default_namespace().to_owned());
+        store = Some(Arc::new(ConfigMapStore::new(client.clone(), &namespace)));
         tokio::spawn(watch(client, namespace, registry.clone()));
     } else {
         registry.set_ready();
@@ -49,6 +55,8 @@ async fn main() -> Result<()> {
         engine,
         registry,
         pdf: Arc::new(pdf),
+        store,
+        delivery_timeout: DELIVERY_TIMEOUT,
     };
 
     let address = format!("{}:{}", config.server.host, config.server.port);
@@ -83,6 +91,7 @@ fn read_dir_templates(dir: &std::path::Path) -> Result<Vec<CustomSource>> {
             source: std::fs::read_to_string(&path).ok(),
             version: "file".to_owned(),
             default_label: false,
+            uid: None,
         });
     }
     Ok(items)

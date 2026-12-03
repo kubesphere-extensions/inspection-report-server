@@ -1,0 +1,30 @@
+# The server authorizes nothing itself: Nexus authenticates and authorizes
+# every request it forwards, and the template endpoints write ConfigMaps
+# with the server's own service account. Only Nexus may reach the API, so
+# no other workload can call it directly and borrow that account.
+#
+# Kubelet probes still reach the pod: traffic from its own node is always
+# allowed. Egress stays open for the Kubernetes API. The CNI must enforce
+# NetworkPolicy (Calico does).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inspection-report-server
+  namespace: service-inspection
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: inspection-report-server
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kubesphere-nexus-system
+          podSelector:
+            matchLabels:
+              app: ks-nexus-apiserver
+      ports:
+        - protocol: TCP
+          port: 8080

@@ -30,6 +30,18 @@ pub enum Error {
     #[snafu(display("report template {name} is read-only"))]
     TemplateReadOnly { name: String },
 
+    #[snafu(display("report template {name} already exists"))]
+    TemplateExists { name: String },
+
+    /// The template changed since the version a write was based on.
+    #[snafu(display("report template {name} has changed; reload it and try again"))]
+    TemplateConflict { name: String },
+
+    /// The server has nowhere to write templates, as when it reads them
+    /// from a directory.
+    #[snafu(display("this server does not store report templates"))]
+    NoTemplateStore,
+
     #[snafu(display("invalid report template: {message}"))]
     InvalidTemplate {
         message: String,
@@ -79,6 +91,9 @@ impl Error {
             }
             Error::TemplateNotFound { .. } => StatusCode::NOT_FOUND,
             Error::TemplateReadOnly { .. }
+            | Error::TemplateExists { .. }
+            | Error::TemplateConflict { .. }
+            | Error::NoTemplateStore
             | Error::NotFinished { .. }
             | Error::NothingToExport { .. } => StatusCode::CONFLICT,
             Error::RenderTimeout => StatusCode::UNPROCESSABLE_ENTITY,
