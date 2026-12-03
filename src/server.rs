@@ -26,8 +26,8 @@ use crate::{
     record::RecordInput,
     template::{
         ReportTemplate, is_builtin_name,
-        registry::{CustomSource, Registry, Selection, TemplateEntry},
-        store::{TemplateStore, Updated, is_valid_name},
+        registry::{Change, CustomSource, Registry, Selection, TemplateEntry},
+        store::{TemplateStore, is_valid_name},
     },
 };
 
@@ -469,18 +469,36 @@ async fn create_template(
         return Err(Error::TemplateExists { name });
     }
     compile(&state, &source)?;
-    let seen = state.registry.custom_version(&name);
     let stored = store.create(name, source).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(written(&state, stored, &[seen.as_deref(), None])),
-    ))
+    Ok((StatusCode::CREATED, Json(written(&state, stored).await)))
 }
 
-/// Lets callers read their own write right away, unless the watch got
-/// ahead of this response, and answers with the version written.
-fn written(state: &AppState, stored: CustomSource, superseded: &[Option<&str>]) -> TemplateDetail {
-    state.registry.apply_written(stored.clone(), superseded);
+/// How long a write waits for the watch to deliver it.
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Waits until the registry took in a write, so the caller's next request
+/// sees it or something newer. The watch alone changes the registry, in
+/// order; a write applied here could undo a later change. When the watch
+/// lags beyond the timeout, the write still succeeded and shows up later.
+async fn delivered(state: &AppState, change: Change) {
+    if !state.registry.wait_for(&change, DELIVERY_TIMEOUT).await {
+        tracing::warn!(
+            ?change,
+            "the template watch has not delivered a write yet; it applies once it does"
+        );
+    }
+}
+
+/// Answers with the version written, once the registry has it.
+async fn written(state: &AppState, stored: CustomSource) -> TemplateDetail {
+    delivered(
+        state,
+        Change::Stored {
+            name: stored.name.clone(),
+            version: stored.version.clone(),
+        },
+    )
+    .await;
     let entry = state.registry.entry_of(stored);
     let default = state.registry.default_entry().name;
     TemplateDetail {
@@ -499,15 +517,8 @@ async fn update_template(
     let store = store(&state)?;
     writable(&name)?;
     compile(&state, &body.source)?;
-    let seen = state.registry.custom_version(&name);
-    let Updated { item, replaced } = store
-        .update(name.clone(), body.source, body.version)
-        .await?;
-    Ok(Json(written(
-        &state,
-        item,
-        &[seen.as_deref(), Some(&replaced)],
-    )))
+    let stored = store.update(name, body.source, body.version).await?;
+    Ok(Json(written(&state, stored).await))
 }
 
 /// Deletes a custom template. Reports that name it fail with 404 after.
@@ -517,11 +528,8 @@ async fn delete_template(
 ) -> Result<StatusCode> {
     let store = store(&state)?;
     writable(&name)?;
-    let seen = state.registry.custom_version(&name);
-    let deleted = store.delete(name.clone()).await?;
-    state
-        .registry
-        .remove_written(&name, &[seen.as_deref(), Some(&deleted)]);
+    let uid = store.delete(name.clone()).await?;
+    delivered(&state, Change::Deleted { name, uid }).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

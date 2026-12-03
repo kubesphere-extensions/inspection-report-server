@@ -14,16 +14,8 @@ use kube::{
 use super::registry::{CustomSource, TEMPLATE_KEY, TEMPLATE_LABEL};
 use crate::error::{Error, Result};
 
-/// An update as stored: the template written and the version it replaced.
-#[derive(Debug, Clone)]
-pub struct Updated {
-    pub item: CustomSource,
-    pub replaced: String,
-}
-
-/// Writes custom templates. Each call returns once the write is stored;
-/// the registry picks it up from the store's watch as well, so applying the
-/// result to the registry early only lets callers read their own writes.
+/// Writes custom templates. Each call returns once the write is stored,
+/// with what identifies it in the registry's watch.
 pub trait TemplateStore: Send + Sync {
     /// Stores a new template; fails with [`Error::TemplateExists`] when the
     /// name is taken, by a template or anything else.
@@ -37,9 +29,9 @@ pub trait TemplateStore: Send + Sync {
         name: String,
         source: String,
         version: Option<String>,
-    ) -> BoxFuture<'_, Result<Updated>>;
+    ) -> BoxFuture<'_, Result<CustomSource>>;
 
-    /// Deletes a template and returns the version deleted.
+    /// Deletes a template and returns the UID of what it deleted.
     fn delete(&self, name: String) -> BoxFuture<'_, Result<String>>;
 }
 
@@ -137,7 +129,7 @@ impl TemplateStore for ConfigMapStore {
         name: String,
         source: String,
         version: Option<String>,
-    ) -> BoxFuture<'_, Result<Updated>> {
+    ) -> BoxFuture<'_, Result<CustomSource>> {
         Box::pin(async move {
             let mut config_map = self.get(&name).await?;
             // Replace exactly what was read: an empty resource version would
@@ -160,10 +152,7 @@ impl TemplateStore for ConfigMapStore {
                 .replace(&name, &PostParams::default(), &config_map)
                 .await
                 .map_err(|error| kube_error(&name, error))?;
-            Ok(Updated {
-                item: stored(&name, &replaced)?,
-                replaced: config_map.metadata.resource_version.unwrap_or_default(),
-            })
+            stored(&name, &replaced)
         })
     }
 
@@ -183,7 +172,7 @@ impl TemplateStore for ConfigMapStore {
                 .delete(&name, &params)
                 .await
                 .map_err(|error| kube_error(&name, error))?;
-            Ok(config_map.metadata.resource_version.unwrap_or_default())
+            Ok(config_map.metadata.uid.unwrap_or_default())
         })
     }
 }

@@ -29,7 +29,7 @@ jq -n --rawfile s template.yaml --arg v "$VERSION" '{source: $s, version: $v}' |
 curl -sH "$AUTH" -X DELETE "$REPORT/templates/node-load"
 ```
 
-- 写入成功即生效，随后的报告请求可直接使用。
+- 接口在报告服务的模板表已包含本次写入后才返回，随后的报告请求可直接使用；若期间有人做了更晚的修改，以更晚的为准。
 - 更新只替换模板内容，保留 ConfigMap 的其他标签（如默认模板标签）。
 - 内置模板不可更新或删除，新建时也不能使用内置模板名，均返回 409；名称已被其他 ConfigMap 占用时同样返回 409。接口只改动带模板标签的 ConfigMap，不带该标签的同名 ConfigMap 视为不存在。
 - 报告服务以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。

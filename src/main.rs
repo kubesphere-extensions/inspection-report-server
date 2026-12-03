@@ -90,6 +90,7 @@ fn read_dir_templates(dir: &std::path::Path) -> Result<Vec<CustomSource>> {
             source: std::fs::read_to_string(&path).ok(),
             version: "file".to_owned(),
             default_label: false,
+            uid: None,
         });
     }
     Ok(items)

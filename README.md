@@ -54,7 +54,7 @@ APP_TEMPLATES__DIR=./examples/templates cargo run
 
 `template` 未指定时使用平台默认模板，指定的模板不存在时返回 404。请求体默认不超过 32 MiB（`server.max_body_bytes`）。
 
-模板写接口把模板写入带模板标签的 ConfigMap，写入成功后立即生效；内置模板不可修改或删除（409），模板不合法时返回 400 与 `issues`。以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
+模板写接口把模板写入带模板标签的 ConfigMap，返回时已生效；内置模板不可修改或删除（409），模板不合法时返回 400 与 `issues`。以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
 
 ## 部署
 

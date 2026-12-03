@@ -21,7 +21,7 @@ use inspection_report_server::{
     server::{AppState, router},
     template::{
         registry::{CustomSource, Registry},
-        store::{TemplateStore, Updated},
+        store::TemplateStore,
     },
 };
 use serde_json::{Value, json};
@@ -39,8 +39,8 @@ fn app() -> Router {
 }
 
 fn app_with(limits: Limits, max_body_bytes: usize) -> Router {
-    app_with_store(limits, max_body_bytes, |_| {
-        Some(Arc::new(MemoryStore::default()))
+    app_with_store(limits, max_body_bytes, |registry| {
+        Some(Arc::new(MemoryStore::new(registry, Watch::InOrder)))
     })
 }
 
@@ -71,48 +71,121 @@ fn custom_template(version: &str, source: &str) -> CustomSource {
         source: Some(source.into()),
         version: version.into(),
         default_label: false,
+        uid: Some("uid-custom".into()),
     }
 }
 
+/// How the watch of a [`MemoryStore`] delivers its writes to the registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Watch {
+    /// Each write as it is stored.
+    InOrder,
+    /// Each write, then a later change of the same template that another
+    /// client made before the write's response.
+    ThenLaterChange,
+    /// Older changes still in the stream, then each write, well after the
+    /// write's response.
+    Lagging,
+}
+
 /// Templates in memory, as ConfigMaps would hold them, starting with the
-/// `custom` template the registry has.
+/// `custom` template the registry has, delivered to the registry as the
+/// ConfigMap watch would.
 struct MemoryStore {
+    registry: Arc<Registry>,
+    watch: Watch,
     templates: Mutex<BTreeMap<String, CustomSource>>,
     next_version: Mutex<u64>,
 }
 
-impl Default for MemoryStore {
-    fn default() -> Self {
-        let custom = custom_template("7", CUSTOM);
-        Self {
-            templates: Mutex::new(BTreeMap::from([("custom".to_owned(), custom)])),
-            next_version: Mutex::new(8),
-        }
-    }
+/// A change the watch delivers.
+#[derive(Clone)]
+enum Event {
+    Apply(CustomSource),
+    Delete(String, String),
 }
 
 impl MemoryStore {
+    fn new(registry: Arc<Registry>, watch: Watch) -> Self {
+        Self {
+            registry,
+            watch,
+            templates: Mutex::new(BTreeMap::from([(
+                "custom".to_owned(),
+                custom_template("7", CUSTOM),
+            )])),
+            next_version: Mutex::new(8),
+        }
+    }
+
     fn version(&self) -> String {
         let mut next = self.next_version.lock().unwrap();
         *next += 1;
         (*next - 1).to_string()
+    }
+
+    fn deliver(registry: &Registry, event: Event) {
+        match event {
+            Event::Apply(item) => registry.apply(item),
+            Event::Delete(name, uid) => registry.remove(&name, Some(&uid)),
+        }
+    }
+
+    /// Delivers a write as `watch` says; `older` is a change that came
+    /// before it, `later` one another client made right after it.
+    fn written(&self, write: Event, older: Event, later: Event) {
+        match self.watch {
+            Watch::InOrder => Self::deliver(&self.registry, write),
+            Watch::ThenLaterChange => {
+                Self::deliver(&self.registry, write);
+                Self::deliver(&self.registry, later);
+            }
+            Watch::Lagging => {
+                let registry = self.registry.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    Self::deliver(&registry, older);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    Self::deliver(&registry, write);
+                });
+            }
+        }
+    }
+
+    /// What another client wrote over `item`.
+    fn other(item: &CustomSource, version: String) -> CustomSource {
+        CustomSource {
+            source: Some(CUSTOM.replace("Custom", "Other")),
+            version,
+            ..item.clone()
+        }
     }
 }
 
 impl TemplateStore for MemoryStore {
     fn create(&self, name: String, source: String) -> BoxFuture<'_, Result<CustomSource>> {
         Box::pin(async move {
-            let mut templates = self.templates.lock().unwrap();
-            if templates.contains_key(&name) {
-                return Err(Error::TemplateExists { name });
-            }
-            let item = CustomSource {
-                name: name.clone(),
-                source: Some(source),
-                version: self.version(),
-                default_label: false,
+            let item = {
+                let mut templates = self.templates.lock().unwrap();
+                if templates.contains_key(&name) {
+                    return Err(Error::TemplateExists { name });
+                }
+                let version = self.version();
+                let item = CustomSource {
+                    name: name.clone(),
+                    source: Some(source),
+                    uid: Some(format!("uid-{name}-{version}")),
+                    version,
+                    default_label: false,
+                };
+                templates.insert(name.clone(), item.clone());
+                item
             };
-            templates.insert(name, item.clone());
+            let uid = item.uid.clone().unwrap();
+            // Another client deletes it right away.
+            let deleted = Event::Delete(name.clone(), uid.clone());
+            let older = Event::Delete(name, "uid-before".into());
+            self.written(Event::Apply(item.clone()), older, deleted);
             Ok(item)
         })
     }
@@ -122,30 +195,48 @@ impl TemplateStore for MemoryStore {
         name: String,
         source: String,
         version: Option<String>,
-    ) -> BoxFuture<'_, Result<Updated>> {
+    ) -> BoxFuture<'_, Result<CustomSource>> {
         Box::pin(async move {
-            let mut templates = self.templates.lock().unwrap();
-            let Some(item) = templates.get_mut(&name) else {
-                return Err(Error::TemplateNotFound { name });
+            let (item, previous) = {
+                let mut templates = self.templates.lock().unwrap();
+                let Some(item) = templates.get_mut(&name) else {
+                    return Err(Error::TemplateNotFound { name });
+                };
+                if version.is_some_and(|version| version != item.version) {
+                    return Err(Error::TemplateConflict { name });
+                }
+                let previous = item.clone();
+                item.version = self.version();
+                item.source = Some(source);
+                (item.clone(), previous)
             };
-            if version.is_some_and(|version| version != item.version) {
-                return Err(Error::TemplateConflict { name });
-            }
-            let replaced = std::mem::replace(&mut item.version, self.version());
-            item.source = Some(source);
-            Ok(Updated {
-                item: item.clone(),
-                replaced,
-            })
+            let later = Self::other(&item, self.version());
+            self.written(
+                Event::Apply(item.clone()),
+                Event::Apply(Self::other(&previous, previous.version.clone())),
+                Event::Apply(later),
+            );
+            Ok(item)
         })
     }
 
     fn delete(&self, name: String) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            match self.templates.lock().unwrap().remove(&name) {
-                Some(item) => Ok(item.version),
-                None => Err(Error::TemplateNotFound { name }),
-            }
+            let Some(item) = self.templates.lock().unwrap().remove(&name) else {
+                return Err(Error::TemplateNotFound { name });
+            };
+            let uid = item.uid.clone().unwrap();
+            // Another client creates it again right away.
+            let again = CustomSource {
+                uid: Some(format!("{uid}-again")),
+                ..Self::other(&item, self.version())
+            };
+            self.written(
+                Event::Delete(name, uid.clone()),
+                Event::Apply(item),
+                Event::Apply(again),
+            );
+            Ok(uid)
         })
     }
 }
@@ -721,65 +812,21 @@ async fn refuses_template_writes_without_a_store() {
     assert_eq!(status, StatusCode::OK);
 }
 
-/// A store whose writes return after the watch delivered another version
-/// of `custom`: a later one, as when two writes race, or, when `behind`, the
-/// external change each write is based on, as when the watch lags.
-struct RacingStore {
-    registry: Arc<Registry>,
-    behind: bool,
-}
-
-impl RacingStore {
-    fn deliver(&self, version: &str) {
-        let source = CUSTOM.replace("Custom", &format!("Version {version}"));
-        self.registry.apply(custom_template(version, &source));
-    }
-}
-
-impl TemplateStore for RacingStore {
-    fn create(&self, name: String, _: String) -> BoxFuture<'_, Result<CustomSource>> {
-        Box::pin(async move { Err(Error::TemplateExists { name }) })
-    }
-
-    fn update(
-        &self,
-        _: String,
-        source: String,
-        _: Option<String>,
-    ) -> BoxFuture<'_, Result<Updated>> {
-        Box::pin(async move {
-            // Based on version 8, which someone else wrote over 7.
-            self.deliver(if self.behind { "8" } else { "10" });
-            Ok(Updated {
-                item: custom_template("9", &source),
-                replaced: "8".into(),
-            })
-        })
-    }
-
-    fn delete(&self, _: String) -> BoxFuture<'_, Result<String>> {
-        Box::pin(async move {
-            // Deleted version 11; when not behind, created again as 12.
-            self.deliver(if self.behind { "11" } else { "12" });
-            Ok("11".into())
-        })
-    }
-}
-
-fn racing_app(behind: bool) -> Router {
+fn app_watching(watch: Watch) -> Router {
     app_with_store(Limits::default(), 1 << 20, move |registry| {
-        Some(Arc::new(RacingStore { registry, behind }))
+        Some(Arc::new(MemoryStore::new(registry, watch)))
     })
 }
 
-async fn custom_version(app: &Router) -> Option<Value> {
-    let (status, body, _) = call(app, "GET", &api("/templates/custom"), None).await;
+/// Version of `custom` the app has, `None` when it has none.
+async fn version_of(app: &Router, name: &str) -> Option<Value> {
+    let (status, body, _) = call(app, "GET", &api(&format!("/templates/{name}")), None).await;
     (status == StatusCode::OK).then(|| json_of(&body)["version"].clone())
 }
 
 #[tokio::test]
-async fn late_write_responses_do_not_undo_newer_versions() {
-    let app = racing_app(false);
+async fn writes_never_undo_later_changes() {
+    let app = app_watching(Watch::ThenLaterChange);
     let source = CUSTOM.replace("Custom", "Mine");
     let (status, body, _) = call(
         &app,
@@ -789,19 +836,32 @@ async fn late_write_responses_do_not_undo_newer_versions() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    // The response describes the write; the registry keeps the newer one.
-    assert_eq!(json_of(&body)["version"], "9");
+    // The response describes the write; the app keeps the later change.
+    assert_eq!(json_of(&body)["version"], "8");
     assert_eq!(json_of(&body)["source"], source.as_str());
-    assert_eq!(custom_version(&app).await, Some(json!("10")));
+    assert_eq!(version_of(&app, "custom").await, Some(json!("9")));
 
+    // Created, then deleted by someone else before the response: it stays
+    // deleted.
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        &api("/templates"),
+        Some(json!({ "name": "mine", "source": CUSTOM })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(version_of(&app, "mine").await, None);
+
+    // Deleted, then created again by someone else: the new one stays.
     let (status, _, _) = call(&app, "DELETE", &api("/templates/custom"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(custom_version(&app).await, Some(json!("12")));
+    assert_eq!(version_of(&app, "custom").await, Some(json!("11")));
 }
 
 #[tokio::test]
-async fn writes_apply_over_the_version_they_replaced() {
-    let app = racing_app(true);
+async fn writes_answer_once_a_lagging_watch_delivered_them() {
+    let app = app_watching(Watch::Lagging);
     let (status, _, _) = call(
         &app,
         "PUT",
@@ -810,11 +870,22 @@ async fn writes_apply_over_the_version_they_replaced() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(custom_version(&app).await, Some(json!("9")));
+    // Not the older change the watch delivered first.
+    assert_eq!(version_of(&app, "custom").await, Some(json!("8")));
+
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        &api("/templates"),
+        Some(json!({ "name": "mine", "source": CUSTOM })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(version_of(&app, "mine").await, Some(json!("10")));
 
     let (status, _, _) = call(&app, "DELETE", &api("/templates/custom"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(custom_version(&app).await, None);
+    assert_eq!(version_of(&app, "custom").await, None);
 }
 
 #[tokio::test]
