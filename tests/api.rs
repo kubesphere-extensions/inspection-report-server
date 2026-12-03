@@ -39,17 +39,16 @@ fn app() -> Router {
 }
 
 fn app_with(limits: Limits, max_body_bytes: usize) -> Router {
-    app_with_store(
-        limits,
-        max_body_bytes,
-        Some(Arc::new(MemoryStore::default())),
-    )
+    app_with_store(limits, max_body_bytes, |_| {
+        Some(Arc::new(MemoryStore::default()))
+    })
 }
 
+/// An app whose template store `store` makes, given the registry.
 fn app_with_store(
     limits: Limits,
     max_body_bytes: usize,
-    store: Option<Arc<dyn TemplateStore>>,
+    store: impl FnOnce(Arc<Registry>) -> Option<Arc<dyn TemplateStore>>,
 ) -> Router {
     let engine = Arc::new(Engine::new(limits));
     let registry = Arc::new(Registry::new(engine.clone(), 1 << 20).unwrap());
@@ -60,6 +59,7 @@ fn app_with_store(
         default_label: false,
     });
     registry.set_ready();
+    let store = store(registry.clone());
     let state = AppState {
         engine,
         registry,
@@ -693,7 +693,7 @@ async fn creates_updates_and_deletes_templates() {
 
 #[tokio::test]
 async fn refuses_template_writes_without_a_store() {
-    let app = app_with_store(Limits::default(), 1 << 20, None);
+    let app = app_with_store(Limits::default(), 1 << 20, |_| None);
     for (method, path, body) in [
         (
             "POST",
@@ -716,4 +716,79 @@ async fn refuses_template_writes_without_a_store() {
     }
     let (status, _, _) = call(&app, "GET", &api("/templates/custom"), None).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+/// A store whose writes return only after the watch delivered a later
+/// change of the same template, as when two writes race.
+struct LaggingStore {
+    registry: Arc<Registry>,
+}
+
+impl LaggingStore {
+    fn later(&self, version: &str, title: &str) {
+        self.registry.apply(CustomSource {
+            name: "custom".into(),
+            source: Some(CUSTOM.replace("Custom", title)),
+            version: version.into(),
+            default_label: false,
+        });
+    }
+}
+
+impl TemplateStore for LaggingStore {
+    fn create(&self, name: String, _: String) -> BoxFuture<'_, Result<CustomSource>> {
+        Box::pin(async move { Err(Error::TemplateExists { name }) })
+    }
+
+    fn update(
+        &self,
+        name: String,
+        source: String,
+        _: Option<String>,
+    ) -> BoxFuture<'_, Result<CustomSource>> {
+        Box::pin(async move {
+            self.later("9", "Later");
+            Ok(CustomSource {
+                name,
+                source: Some(source),
+                version: "8".into(),
+                default_label: false,
+            })
+        })
+    }
+
+    fn delete(&self, _: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            // Created again after the delete, and the watch saw it.
+            self.later("10", "Again");
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn late_write_responses_do_not_undo_newer_versions() {
+    let app = app_with_store(Limits::default(), 1 << 20, |registry| {
+        Some(Arc::new(LaggingStore { registry }))
+    });
+    let source = CUSTOM.replace("Custom", "Mine");
+    let (status, body, _) = call(
+        &app,
+        "PUT",
+        &api("/templates/custom"),
+        Some(json!({ "source": source })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // The response describes the write; the registry keeps the newer one.
+    assert_eq!(json_of(&body)["version"], "8");
+    assert_eq!(json_of(&body)["source"], source.as_str());
+    let (_, body, _) = call(&app, "GET", &api("/templates/custom"), None).await;
+    assert_eq!(json_of(&body)["version"], "9");
+
+    let (status, _, _) = call(&app, "DELETE", &api("/templates/custom"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body, _) = call(&app, "GET", &api("/templates/custom"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_of(&body)["version"], "10");
 }

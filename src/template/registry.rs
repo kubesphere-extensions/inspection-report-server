@@ -81,7 +81,12 @@ pub struct CustomSource {
 }
 
 impl CustomSource {
+    /// The template a ConfigMap holds; none for a ConfigMap being deleted,
+    /// which finalizers may keep for a while after the delete succeeded.
     pub fn from_config_map(config_map: &ConfigMap) -> Option<Self> {
+        if config_map.metadata.deletion_timestamp.is_some() {
+            return None;
+        }
         let name = config_map.metadata.name.clone()?;
         let labels = config_map.metadata.labels.clone().unwrap_or_default();
         Some(Self {
@@ -225,6 +230,56 @@ impl Registry {
         });
     }
 
+    /// The entry `item` would make, without storing it.
+    pub fn entry_of(&self, item: CustomSource) -> TemplateEntry {
+        self.custom_entry(item, None)
+    }
+
+    /// Version of a custom template, `None` when there is none.
+    pub fn custom_version(&self, name: &str) -> Option<String> {
+        self.entries
+            .load()
+            .get(name)
+            .filter(|entry| !entry.builtin)
+            .map(|entry| entry.version.clone())
+    }
+
+    /// Applies a write the server made unless the template changed since
+    /// `seen` (its [`Registry::custom_version`] before the write): then the
+    /// watch has delivered something at least as new, and an early apply
+    /// could only bring back an older version. Returns whether it applied.
+    pub fn apply_written(&self, item: CustomSource, seen: Option<&str>) -> bool {
+        if Self::is_builtin(&item.name) {
+            return false;
+        }
+        let mut applied = false;
+        self.entries.rcu(|entries| {
+            applied = unchanged(entries, &item.name, seen);
+            let mut entries = BTreeMap::clone(entries);
+            if applied {
+                let entry = self.custom_entry(item.clone(), entries.get(&item.name));
+                entries.insert(item.name.clone(), entry);
+            }
+            entries
+        });
+        applied
+    }
+
+    /// Removes a template the server deleted unless it changed since
+    /// `seen`, as when it was created again and the watch delivered that.
+    pub fn remove_written(&self, name: &str, seen: Option<&str>) -> bool {
+        let mut removed = false;
+        self.entries.rcu(|entries| {
+            removed = seen.is_some() && unchanged(entries, name, seen);
+            let mut entries = BTreeMap::clone(entries);
+            if removed {
+                entries.remove(name);
+            }
+            entries
+        });
+        removed
+    }
+
     pub fn remove(&self, name: &str) {
         self.entries.rcu(|entries| {
             let mut entries = BTreeMap::clone(entries);
@@ -294,6 +349,15 @@ impl Registry {
     }
 }
 
+/// Whether the custom template `name` still has version `seen`.
+fn unchanged(entries: &BTreeMap<String, TemplateEntry>, name: &str, seen: Option<&str>) -> bool {
+    let current = entries
+        .get(name)
+        .filter(|entry| !entry.builtin)
+        .map(|entry| entry.version.as_str());
+    current == seen
+}
+
 fn selection(entry: TemplateEntry) -> Selection {
     let template = entry
         .template()
@@ -325,6 +389,9 @@ pub async fn watch(client: Client, namespace: String, registry: Arc<Registry>) {
             Ok(watcher::Event::Apply(config_map)) => {
                 if let Some(item) = CustomSource::from_config_map(&config_map) {
                     registry.apply(item);
+                } else if let Some(name) = config_map.metadata.name.as_deref() {
+                    // Being deleted: gone for reports already.
+                    registry.remove(name);
                 }
             }
             Ok(watcher::Event::Delete(config_map)) => {
@@ -403,6 +470,42 @@ mod tests {
         ]);
         assert!(registry.get("generic").unwrap().builtin);
         assert!(registry.get("empty").unwrap().template().is_none());
+    }
+
+    #[test]
+    fn applies_writes_only_over_what_they_saw() {
+        let registry = registry();
+        registry.apply(custom("mine", Some(VALID), "1", false));
+        // The watch delivered version 3 before the response of version 2.
+        registry.apply(custom("mine", Some(VALID), "3", false));
+        assert!(!registry.apply_written(custom("mine", Some(VALID), "2", false), Some("1")));
+        assert_eq!(registry.custom_version("mine").as_deref(), Some("3"));
+        assert!(registry.apply_written(custom("mine", Some(VALID), "4", false), Some("3")));
+        assert_eq!(registry.custom_version("mine").as_deref(), Some("4"));
+
+        assert!(registry.apply_written(custom("new", Some(VALID), "5", false), None));
+        assert!(!registry.apply_written(custom("new", Some(VALID), "6", false), None));
+        assert!(!registry.apply_written(custom("generic", Some(VALID), "7", false), None));
+
+        // Created again since the delete: keep the new one.
+        assert!(!registry.remove_written("mine", Some("3")));
+        assert!(registry.get("mine").is_some());
+        assert!(registry.remove_written("mine", Some("4")));
+        assert!(registry.get("mine").is_none());
+        assert!(!registry.remove_written("generic", None));
+        assert!(registry.get("generic").is_some());
+    }
+
+    #[test]
+    fn skips_config_maps_being_deleted() {
+        let mut config_map = ConfigMap::default();
+        config_map.metadata.name = Some("mine".into());
+        assert!(CustomSource::from_config_map(&config_map).is_some());
+        config_map.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+            ));
+        assert!(CustomSource::from_config_map(&config_map).is_none());
     }
 
     #[test]

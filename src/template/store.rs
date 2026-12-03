@@ -56,7 +56,9 @@ impl ConfigMapStore {
             .await
             .map_err(|error| kube_error(name, error))?;
         config_map
-            .filter(is_template)
+            .filter(|config_map| {
+                is_template(config_map) && config_map.metadata.deletion_timestamp.is_none()
+            })
             .ok_or_else(|| Error::TemplateNotFound {
                 name: name.to_owned(),
             })
@@ -73,8 +75,11 @@ fn is_template(config_map: &ConfigMap) -> bool {
 }
 
 fn stored(name: &str, config_map: &ConfigMap) -> Result<CustomSource> {
-    CustomSource::from_config_map(config_map)
-        .ok_or_else(|| Error::internal(format!("the ConfigMap of template {name} has no name")))
+    CustomSource::from_config_map(config_map).ok_or_else(|| {
+        Error::internal(format!(
+            "the ConfigMap of template {name} has no name or is being deleted"
+        ))
+    })
 }
 
 /// Errors of the Kubernetes API in the terms of the template API.
@@ -120,8 +125,13 @@ impl TemplateStore for ConfigMapStore {
     ) -> BoxFuture<'_, Result<CustomSource>> {
         Box::pin(async move {
             let mut config_map = self.get(&name).await?;
-            if let Some(version) = version {
-                config_map.metadata.resource_version = Some(version);
+            // Replace exactly what was read: an empty resource version would
+            // make the replace unconditional, so compare here and keep the
+            // one read.
+            if version.is_some_and(|version| {
+                config_map.metadata.resource_version.as_ref() != Some(&version)
+            }) {
+                return Err(Error::TemplateConflict { name });
             }
             config_map
                 .data
@@ -161,13 +171,13 @@ impl TemplateStore for ConfigMapStore {
 }
 
 /// Whether `name` can name a ConfigMap: a DNS subdomain (RFC 1123) of
-/// lowercase letters, digits, `-` and `.`, at most 253 characters.
+/// lowercase letters, digits, `-` and `.`, at most 253 characters. As in
+/// Kubernetes, the parts between dots have no length limit of their own.
 pub fn is_valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 253
         && name.split('.').all(|label| {
             !label.is_empty()
-                && label.len() <= 63
                 && label
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -184,10 +194,11 @@ mod tests {
 
     #[test]
     fn checks_names() {
-        for name in ["a", "node-load", "v1.2", "0x"] {
+        let longest = "a".repeat(253);
+        for name in ["a", "node-load", "v1.2", "0x", &"a".repeat(64), &longest] {
             assert!(is_valid_name(name), "{name}");
         }
-        let long = "a".repeat(64);
+        let long = "a".repeat(254);
         for name in [
             "", "Node", "-a", "a-", "a..b", ".a", "a_b", "a/b", "中文", &long,
         ] {

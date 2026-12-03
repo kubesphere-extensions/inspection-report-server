@@ -26,7 +26,7 @@ use crate::{
     record::RecordInput,
     template::{
         ReportTemplate, is_builtin_name,
-        registry::{Registry, Selection, TemplateEntry},
+        registry::{CustomSource, Registry, Selection, TemplateEntry},
         store::{TemplateStore, is_valid_name},
     },
 };
@@ -463,9 +463,23 @@ async fn create_template(
         return Err(Error::TemplateExists { name });
     }
     compile(&state, &source)?;
-    let stored = store.create(name.clone(), source).await?;
-    state.registry.apply(stored);
-    Ok((StatusCode::CREATED, Json(detail(&state, &name)?)))
+    let seen = state.registry.custom_version(&name);
+    let stored = store.create(name, source).await?;
+    Ok((StatusCode::CREATED, Json(written(&state, stored, seen))))
+}
+
+/// Lets callers read their own write right away, unless the watch got
+/// ahead of this response, and answers with the version written.
+fn written(state: &AppState, stored: CustomSource, seen: Option<String>) -> TemplateDetail {
+    state
+        .registry
+        .apply_written(stored.clone(), seen.as_deref());
+    let entry = state.registry.entry_of(stored);
+    let default = state.registry.default_entry().name;
+    TemplateDetail {
+        summary: summary(&entry, &default),
+        source: entry.source.clone(),
+    }
 }
 
 /// Checks and stores a new version of a custom template; its labels, such
@@ -478,11 +492,11 @@ async fn update_template(
     let store = store(&state)?;
     writable(&name)?;
     compile(&state, &body.source)?;
+    let seen = state.registry.custom_version(&name);
     let stored = store
         .update(name.clone(), body.source, body.version)
         .await?;
-    state.registry.apply(stored);
-    Ok(Json(detail(&state, &name)?))
+    Ok(Json(written(&state, stored, seen)))
 }
 
 /// Deletes a custom template. Reports that name it fail with 404 after.
@@ -492,8 +506,9 @@ async fn delete_template(
 ) -> Result<StatusCode> {
     let store = store(&state)?;
     writable(&name)?;
+    let seen = state.registry.custom_version(&name);
     store.delete(name.clone()).await?;
-    state.registry.remove(&name);
+    state.registry.remove_written(&name, seen.as_deref());
     Ok(StatusCode::NO_CONTENT)
 }
 
