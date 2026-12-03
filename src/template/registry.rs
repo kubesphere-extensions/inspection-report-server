@@ -528,7 +528,7 @@ mod tests {
     fn loads_the_built_in_templates() {
         let registry = registry();
         assert!(registry.get("generic").unwrap().template().is_some());
-        assert!(registry.get("customized").unwrap().template().is_some());
+        assert!(registry.get("customized").is_none());
         assert_eq!(registry.default_entry().name, "generic");
     }
 

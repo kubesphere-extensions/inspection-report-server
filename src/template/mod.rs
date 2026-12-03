@@ -17,10 +17,10 @@ use crate::error::TemplateIssue;
 pub const TEMPLATE_VERSION: u32 = 1;
 
 /// Template names that the server ships and that ConfigMaps cannot take.
-pub const BUILTIN_TEMPLATES: [(&str, &str); 2] = [
-    ("generic", include_str!("builtin/generic.yaml")),
-    ("customized", include_str!("builtin/customized.yaml")),
-];
+/// Only the general fallback is compiled in; report-specific templates,
+/// such as `customized`, are deployed as ConfigMaps from `deploy/templates/`.
+pub const BUILTIN_TEMPLATES: [(&str, &str); 1] =
+    [("generic", include_str!("builtin/generic.yaml"))];
 
 /// Whether `name` is taken by a built-in template.
 pub fn is_builtin_name(name: &str) -> bool {

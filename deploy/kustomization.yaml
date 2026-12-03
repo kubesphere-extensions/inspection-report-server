@@ -19,6 +19,18 @@ resources:
   - networkpolicy.yaml
   - apiservice.yaml
   - entry.yaml
+# Report templates beyond the built-in generic one, one ConfigMap each; the
+# ConfigMap name is the template name. Drop or patch them per environment;
+# the server falls back to generic when none loads.
+configMapGenerator:
+  - name: customized
+    namespace: service-inspection
+    files:
+      - template.yaml=templates/customized.yaml
+    options:
+      disableNameSuffixHash: true
+      labels:
+        inspection.nexus.kubesphere.io/report-template: "true"
 images:
   # Use a `-debug` tag, such as main-debug, for an image with a shell.
   - name: hub.kubesphere.com.cn/kubesphere/inspection-report-server

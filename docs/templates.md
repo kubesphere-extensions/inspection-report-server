@@ -2,7 +2,7 @@
 
 > 写给交付工程师与平台管理员：如何编写、部署和调试巡检报告模板。设计取舍见[设计文档](./design.md)。
 
-报告模板是一份 YAML，描述报告由哪些积木组成、每个积木从数据上下文取什么数据。字段的完整定义以 [`schemas/report-template.schema.json`](../schemas/report-template.schema.json) 为准，模板可读的数据以 [`schemas/data-context.schema.json`](../schemas/data-context.schema.json) 为准。可以从内置模板入手：复制 [`generic`](../src/template/builtin/generic.yaml) 或 [`customized`](../src/template/builtin/customized.yaml) 后修改。
+报告模板是一份 YAML，描述报告由哪些积木组成、每个积木从数据上下文取什么数据。字段的完整定义以 [`schemas/report-template.schema.json`](../schemas/report-template.schema.json) 为准，模板可读的数据以 [`schemas/data-context.schema.json`](../schemas/data-context.schema.json) 为准。可以从现有模板入手：复制内置的 [`generic`](../src/template/builtin/generic.yaml) 或随部署清单下发的 [`customized`](../deploy/templates/customized.yaml) 后修改。
 
 ## 部署
 
@@ -10,9 +10,20 @@
 
 - `kubectl apply` 或 Helm 更新后，报告服务通过 watch 在数秒内生效，不需要重启。
 - 加 `inspection.nexus.kubesphere.io/default-template: "true"` 标签设为平台默认模板；没有时使用内置 `generic`。多个模板带该标签时按名称取第一个，模板列表会提示冲突。
-- `generic`、`customized` 是内置模板名，同名 ConfigMap 会被忽略。
+- `generic` 是内置模板名，同名 ConfigMap 会被忽略。它编译进镜像，始终可用：漏配 ConfigMap、自定义模板从未成功加载，或本地不连接 Kubernetes 启动时，报告仍可用它生成。
+- `customized`（依赖 cmft 规则组）不内置，是随部署清单下发的自定义模板，见下文「随部署下发」。
 - 模板加载失败时保留上一个可用版本继续渲染，`GET /kapis/inspection-report.nexus.kubesphere.io/v1alpha1/templates` 中该模板状态为 `stale` 并列出问题；从未成功加载的模板状态为 `failed`。
 - 报告请求以 `template` 字段选择模板，未指定时使用平台默认模板；控制台负责记录巡检任务选用的模板并在请求中带上。
+
+### 随部署下发
+
+[`deploy/templates/`](../deploy/templates/) 中的模板由 [`deploy/kustomization.yaml`](../deploy/kustomization.yaml) 的 `configMapGenerator` 生成同名、带模板标签的 ConfigMap，随 `kubectl apply -k deploy/` 一起部署，目前只有 `customized`。各环境按需在自己的 kustomize overlay 中调整：
+
+- 不需要：在 overlay 中用 `$patch: delete` 删去该 ConfigMap；已部署的 ConfigMap 不会因为从清单中删去而被删除，需要 `kubectl delete` 或 `apply --prune`。
+- 修改：在 overlay 中加一项同名、同命名空间、`behavior: replace` 的 `configMapGenerator`，`files` 指向本环境的模板文件（`template.yaml=<文件>`）；名称与模板标签沿用清单。
+- 新增：放入 `templates/` 并在 `configMapGenerator` 中照样登记一项。
+
+重新 `kubectl apply -k` 会把这些 ConfigMap 恢复成清单中的内容，覆盖经接口或 `kubectl edit` 所做的修改。需要长期保留的修改应写进 overlay；只通过接口维护的模板不要放进清单。
 
 ### 通过接口维护
 

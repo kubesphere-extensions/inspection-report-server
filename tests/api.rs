@@ -370,12 +370,12 @@ async fn renders_reports_with_the_requested_template() {
         &api("/reports"),
         Some(with(
             record("t", "Succeeded"),
-            json!({ "template": "customized" }),
+            json!({ "template": "generic" }),
         )),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(json_of(&body)["template"]["name"], "customized");
+    assert_eq!(json_of(&body)["template"]["name"], "generic");
 
     let (status, _, _) = call(
         &app,
@@ -624,7 +624,7 @@ async fn serves_contexts_templates_and_previews() {
         .iter()
         .map(|item| item["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["custom", "customized", "generic"]);
+    assert_eq!(names, ["custom", "generic"]);
     let generic = list["items"]
         .as_array()
         .unwrap()
@@ -776,7 +776,7 @@ async fn creates_updates_and_deletes_templates() {
     for (method, name, expected) in [
         ("PUT", "generic", StatusCode::CONFLICT),
         ("PUT", "missing", StatusCode::NOT_FOUND),
-        ("DELETE", "customized", StatusCode::CONFLICT),
+        ("DELETE", "generic", StatusCode::CONFLICT),
         ("DELETE", "missing", StatusCode::NOT_FOUND),
     ] {
         let body = (method == "PUT").then(|| json!({ "source": CUSTOM }));

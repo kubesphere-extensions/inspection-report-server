@@ -24,11 +24,11 @@ cargo fmt --all
 UPDATE_SCHEMAS=1 cargo test schemas_are_current
 ```
 
-本地运行时不连接 Kubernetes，从目录读取自定义模板：
+本地运行时不连接 Kubernetes，从目录读取自定义模板。内置的 `generic` 始终可用；需要 `customized` 时读取 `deploy/templates`，读取示例模板时用 `examples/templates`：
 
 ```bash
 cp examples/config.yaml config.yaml
-APP_TEMPLATES__DIR=./examples/templates cargo run
+APP_TEMPLATES__DIR=./deploy/templates cargo run
 ```
 
 配置项见 [examples/config.yaml](examples/config.yaml)，每项都可用 `APP_` 前缀的环境变量覆盖（`__` 表示层级）。
@@ -60,13 +60,14 @@ APP_TEMPLATES__DIR=./examples/templates cargo run
 
 [deploy/](deploy/) 是 kustomize 清单，部署到巡检服务的命名空间 `service-inspection`：
 
-| 文件                              | 内容                                                                                                                                                                             |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rbac.yaml`                       | ServiceAccount 与 Role，读写本命名空间的 ConfigMap（自定义模板）                                                                                                                 |
-| `service.yaml`、`deployment.yaml` | ClusterIP Service 与 Deployment                                                                                                                                                  |
-| `networkpolicy.yaml`              | 只允许 Nexus（`kubesphere-nexus-system` 命名空间中 `app: ks-nexus-apiserver` 的 Pod）访问 8080 端口                                                                              |
-| `apiservice.yaml`                 | 注册到 Nexus 的 `APIService`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）                                                                                |
-| `entry.yaml`                      | 入口 `GlobalRole` 与 `GlobalRoleBinding`：所有已登录用户（`system:authenticated`）可调用 `POST /reports`、`POST /reports/export`，以及 `GET /templates`、`GET /templates/{name}` |
+| 文件                              | 内容                                                                                                                                                                                      |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rbac.yaml`                       | ServiceAccount 与 Role，读写本命名空间的 ConfigMap（自定义模板）                                                                                                                          |
+| `service.yaml`、`deployment.yaml` | ClusterIP Service 与 Deployment                                                                                                                                                           |
+| `networkpolicy.yaml`              | 只允许 Nexus（`kubesphere-nexus-system` 命名空间中 `app: ks-nexus-apiserver` 的 Pod）访问 8080 端口                                                                                       |
+| `apiservice.yaml`                 | 注册到 Nexus 的 `APIService`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）                                                                                         |
+| `templates/`                      | 随部署下发的报告模板（目前是 `customized`），`kustomization.yaml` 为每份生成同名、带模板标签的 ConfigMap，各环境可在 overlay 中删除或替换，见[模板编写指南](docs/templates.md#随部署下发) |
+| `entry.yaml`                      | 入口 `GlobalRole` 与 `GlobalRoleBinding`：所有已登录用户（`system:authenticated`）可调用 `POST /reports`、`POST /reports/export`，以及 `GET /templates`、`GET /templates/{name}`          |
 
 镜像 tag 在 `kustomization.yaml` 的 `images` 中修改，默认 `main`。
 

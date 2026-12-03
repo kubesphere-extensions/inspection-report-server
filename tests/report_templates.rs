@@ -1,4 +1,6 @@
-//! The built-in templates against a cmft-like record. Expected cells follow
+//! The templates this repository ships, the built-in `generic` and the
+//! `customized` one deployed from `deploy/templates/`, against a cmft-like
+//! record. Expected cells follow
 //! the console's TypeScript report code (`customized-report.mappers.ts` and
 //! `customized-report-document.ts` of kubesphere-nexus-console) applied to
 //! the KubeEye `customized` view of the same results, worked out by hand.
@@ -9,7 +11,7 @@ use inspection_report_server::{
     document::{ReportBlock, ReportDocument, ReportText, TemplateRef},
     engine::{Engine, Limits, RenderInput},
     record::{ClusterResultDto, ObjectMeta, Scope, TaskDto, TaskSpec, TaskStatus},
-    template::{BUILTIN_TEMPLATES, parse},
+    template::{BUILTIN_TEMPLATES, is_builtin_name, parse},
 };
 use serde_json::{Value, json};
 
@@ -68,10 +70,18 @@ fn host_result() -> Value {
     })
 }
 
+/// Templates deployed as ConfigMaps rather than compiled in.
+const DEPLOYED_TEMPLATES: [(&str, &str); 1] = [(
+    "customized",
+    include_str!("../deploy/templates/customized.yaml"),
+)];
+
 fn render(name: &str, scope: Scope) -> ReportDocument {
+    let builtin = is_builtin_name(name);
     let source = BUILTIN_TEMPLATES
         .iter()
-        .find(|(builtin, _)| *builtin == name)
+        .chain(&DEPLOYED_TEMPLATES)
+        .find(|(shipped, _)| *shipped == name)
         .unwrap()
         .1;
     let template = parse(source, 1 << 20).unwrap();
@@ -115,7 +125,7 @@ fn render(name: &str, scope: Scope) -> ReportDocument {
         template: &template,
         template_ref: TemplateRef {
             name: name.into(),
-            builtin: true,
+            builtin,
         },
         context: &context,
         notices: Vec::new(),
