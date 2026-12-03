@@ -46,9 +46,9 @@
 
 报告请求未指定 `template` 字段时，报告服务按以下规则选择模板：
 
-1. 优先选择带 `inspection.nexus.kubesphere.io/default-template: "true"` 标签的自定义模板。
-2. 若有多个自定义模板带该标签，按模板名称字典序取第一个，并在 `GET /templates` 的 `defaultConflict` 字段中提示冲突。
-3. 若没有自定义模板带该标签（或带标签的模板从未成功加载），回退使用内置 `generic`。
+1. 优先从**可渲染**（状态为 `ready` 或保留了上一可用版本的 `stale`）且带 `inspection.nexus.kubesphere.io/default-template: "true"` 标签的自定义模板中选择。
+2. 若有多个自定义模板带该标签，按模板名称字典序跳过从未加载成功（`failed`）的条目，选中第一个可渲染的带标签模板；同时所有带该标签的模板（含 `failed`）都会列在 `GET /templates` 的 `defaultConflict` 字段中提示冲突。
+3. 只有在没有任何可渲染的带标签自定义模板时，才回退使用内置 `generic`。
 
 ### 1.4 推荐开发流
 
@@ -539,7 +539,7 @@ vars:
 
 #### 配方 4：按 `scope` 动态适配标题层级
 
-平台巡检（多集群）时集群名占 1 级标题、表格用 2 级标题；单集群巡检时不显示集群分组标题、表格直接升为 1 级标题（见 [`src/template/builtin/generic.yaml`](../src/template/builtin/generic.yaml)）：
+集群巡检（`scope == 'cluster'`）包含多个业务集群，集群名占 1 级标题、表格用 2 级标题；平台巡检（`scope == 'platform'`）针对 global 集群，不显示集群分组标题、表格直接升为 1 级标题（见 [`src/template/builtin/generic.yaml`](../src/template/builtin/generic.yaml)）：
 
 ```yaml
 vars:
@@ -676,15 +676,15 @@ jq -n --slurpfile t task.json --slurpfile p plan.json --slurpfile r results.json
   > record.json
 ```
 
-> 如果是集群巡检，将上述命令中的 `scope` 改为 `cluster`。
+> 如果是集群巡检，请求 Nexus 巡检 API 时除将 `scope` 改为 `cluster` 外，还需传入租户和地域参数 `tenant=<tenant>&region=<region>`（如 `?scope=cluster&tenant=<tenant>&region=<region>`），并在 `record.json` 中将 `scope` 设为 `"cluster"`。
 
 ### 7.2 方式 A：在本地启动服务调试（无需连接 Kubernetes）
 
-将自定义模板放在本地目录（例如 `./my-templates/my-report.yaml`，文件名去掉 `.yaml` 即模板名），使用 `APP_TEMPLATES__DIR` 启动：
+将上面编写的模板保存为 `./my-templates/node-load.yaml`（文件名去掉 `.yaml` 即模板名 `node-load`），使用 `APP_TEMPLATES__DIR` 指向该目录启动（若需本地加载 `customized`，可指向 `./deploy/templates`）：
 
 ```bash
 cp examples/config.yaml config.yaml
-APP_TEMPLATES__DIR=./deploy/templates cargo run
+APP_TEMPLATES__DIR=./my-templates cargo run
 ```
 
 本地启动后，将 `REPORT` 指向本地地址即可免鉴权调试：
@@ -694,6 +694,8 @@ REPORT="http://127.0.0.1:8080/kapis/inspection-report.nexus.kubesphere.io/v1alph
 ```
 
 ### 7.3 查看上下文、试算预览与导出 PDF
+
+> **在线调试权限说明**：若通过 Nexus 访问线上的报告服务（而非本地 `127.0.0.1:8080`），普通已登录用户默认仅拥有 `POST /reports`、`POST /reports/export` 与 `GET /templates` 权限；调用 `POST /contexts` 和 `POST /previews` 还需要对应资源的 `create` 权限（默认仅 `global-admin` 等管理员角色具备）。
 
 1. **查看规范化后的数据上下文**（核对字段名、Prometheus 样本标签、findings 结构）：
 
@@ -705,7 +707,7 @@ curl -sH "$AUTH" -H 'Content-Type: application/json' \
 2. **用未保存的模板试算预览**（不入库、不影响线上）：
 
 ```bash
-jq --rawfile s my-report.yaml '. + {source: $s}' record.json |
+jq --rawfile s ./my-templates/node-load.yaml '. + {source: $s}' record.json |
   curl -sH "$AUTH" -H 'Content-Type: application/json' \
     -X POST "$REPORT/previews" -d @- | jq .
 ```
@@ -737,21 +739,25 @@ jq '. + {template: "node-load", name: "巡检报告-2026-12-03"}' record.json |
 
 调用写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限，设置默认模板需要 `default-template` 的 `update` 权限（默认仅 `global-admin` 具备）。写入前服务端会自动执行与 `/previews` 相同的全量校验，不合法时返回 `400` 且不写入。
 
+> 若上一节曾将 `REPORT` 切换为本地地址，执行本节前请先切回 Nexus 地址（本地目录模式不支持写接口，会返回 409）。
+
 ```bash
+REPORT="$NEXUS/kapis/inspection-report.nexus.kubesphere.io/v1alpha1"
+
 # 1. 查看所有模板及状态（ready / stale / failed）与默认模板冲突
 curl -sH "$AUTH" "$REPORT/templates" | jq .
 
-# 2. 查看单个模板详情（获取当前 version 用于乐观锁更新）
-curl -sH "$AUTH" "$REPORT/templates/node-load" | jq .
-VERSION=$(curl -sH "$AUTH" "$REPORT/templates/node-load" | jq -r '.version')
-
-# 3. 新建模板（name 须为 1–253 位小写字母、数字、'-' 或 '.'，首尾为字母或数字），成功返回 201
-jq -n --rawfile s my-report.yaml '{name: "node-load", source: $s}' |
+# 2. 新建模板（name 须为 1–253 位小写字母、数字、'-' 或 '.'，首尾为字母或数字），成功返回 201
+jq -n --rawfile s ./my-templates/node-load.yaml '{name: "node-load", source: $s}' |
   curl -sH "$AUTH" -H 'Content-Type: application/json' \
     -X POST "$REPORT/templates" -d @-
 
+# 3. 创建成功且同步后，查看模板详情并获取当前 version（用于乐观锁更新）
+curl -sH "$AUTH" "$REPORT/templates/node-load" | jq .
+VERSION=$(curl -sH "$AUTH" "$REPORT/templates/node-load" | jq -r '.version')
+
 # 4. 更新模板（传 version 启用乐观锁，期间被他人改过返回 409；省略 version 则直接覆盖），成功返回 200
-jq -n --rawfile s my-report.yaml --arg v "$VERSION" '{source: $s, version: $v}' |
+jq -n --rawfile s ./my-templates/node-load.yaml --arg v "$VERSION" '{source: $s, version: $v}' |
   curl -sH "$AUTH" -H 'Content-Type: application/json' \
     -X PUT "$REPORT/templates/node-load" -d @-
 
