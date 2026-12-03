@@ -205,7 +205,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 - 导出以 `name` 作为 PDF 的文件名与报告标题，与控制台原导出一致；模板的 `title` 只是默认名称。`task.status.phase` 不是 `Succeeded` 或 `Failed` 时返回 409；没有任何集群有可用结果时同样返回 409。集群是否可用与报告的 `failedClusters` 口径一致：带非空 `error` 或没有 `result` 的集群不可用（包括平台巡检的 global 集群失败）。部分集群失败时照常导出，由控制台据 `failedClusters` 先行确认。
 - 导出的 PDF 含出错积木时，响应带 `x-report-has-errors: true`。
 - 失败时返回带 `message` 的 JSON，包括无法解析的请求体；模板不合法时另带 `issues`（位置与原因）。
-- 模板写接口：报告服务以自身服务账号写 ConfigMap，谁能调用由 Nexus 入口鉴权决定，报告服务不转发调用者身份。新建的 ConfigMap 只带模板标签；更新只替换 `data["template.yaml"]`，保留其他标签，始终以读取时的资源版本作前置条件提交，防止覆盖并发的标签变更；请求带 `version` 且与读取的版本不同（包括空字符串）时直接返回 409。删除以读取时的资源版本和 UID 作前置条件。接口只操作带模板标签的 ConfigMap，正在删除（带 `deletionTimestamp`，如有 finalizer）的 ConfigMap 视为不存在，watch 与重新列举也不再加载它。写入成功后立即更新内存中的模板表，不等 watch 事件；但若写入期间 watch 已更新同名模板，以 watch 为准，避免迟到的响应把模板表退回旧版本或删掉重建的模板。内置模板名不可新建、更新或删除（409）；以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
+- 模板写接口：报告服务以自身服务账号写 ConfigMap，谁能调用由 Nexus 入口鉴权决定，报告服务不转发调用者身份。因此报告服务只能由 Nexus 访问：部署清单带 NetworkPolicy，只放行 `kubesphere-nexus-system` 中 `app: ks-nexus-apiserver` 的 Pod，防止其他工作负载绕过 Nexus 借用服务账号。新建的 ConfigMap 只带模板标签；更新只替换 `data["template.yaml"]`，保留其他标签，始终以读取时的资源版本作前置条件提交，防止覆盖并发的标签变更；请求带 `version` 且与读取的版本不同（包括空字符串）时直接返回 409。删除以读取时的资源版本和 UID 作前置条件。接口只操作带模板标签的 ConfigMap，正在删除（带 `deletionTimestamp`，如有 finalizer）的 ConfigMap 视为不存在，watch 与重新列举也不再加载它。写入成功后立即更新内存中的模板表，不等 watch 事件；但若写入期间 watch 已更新同名模板，以 watch 为准，避免迟到的响应把模板表退回旧版本或删掉重建的模板。内置模板名不可新建、更新或删除（409）；以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
 
 ## 模板选择
 

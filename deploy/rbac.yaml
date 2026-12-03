@@ -1,6 +1,7 @@
 # The server reads report template ConfigMaps in its own namespace and
 # writes them for the template endpoints. RBAC cannot select by label; the
-# server only changes ConfigMaps that carry the report template label.
+# server only changes ConfigMaps that carry the report template label, and
+# networkpolicy.yaml keeps every caller but Nexus from borrowing this account.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
