@@ -646,7 +646,7 @@ printf 'data:image/svg+xml;base64,%s\n' "$(base64 < logo.svg | tr -d '\n')"
 
 ### 6.2 字体与目录建议
 
-- 镜像默认内置 `fonts-noto-cjk`（通过 `/usr/share/fonts` 加载）。指定 `pdf.font` 后会优先使用该字体，缺失字符时自动由内置字体补足。
+- 镜像默认只内置黑体 `Noto Sans CJK`（Regular 与 Bold，通过 `/usr/share/fonts` 加载），报告全篇使用黑体，不含宋体 `Noto Serif CJK`。指定 `pdf.font` 后会优先使用该字体，缺失字符时自动由内置字体补足；`pdf.font` 设为镜像中没有的字体（如 `Noto Serif CJK SC`）时，整篇报告仍以黑体显示。
 - 启用 `toc: true` 时，建议对需要在目录中出现但控制台页面不需要重复显示的大章节，配合 `heading` + `pdfOnly: true` 使用（参见 [`deploy/templates/customized.yaml`](../deploy/templates/customized.yaml)）。
 
 ---

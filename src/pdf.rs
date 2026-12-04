@@ -186,6 +186,8 @@ const FONTS: [&str; 4] = [
     "SimHei",
     "Noto Sans CJK SC",
     "Noto Sans SC",
+    // Typst's embedded fonts have no proportional sans, so without a CJK
+    // font installed Latin text falls back to this serif.
     "Libertinus Serif",
 ];
 
@@ -496,6 +498,7 @@ pub(crate) mod tests {
         document.pdf.font = Some("Noto Sans CJK SC".into());
         let source = typst_source(&document, "report", None);
         assert!(source.contains("#let fonts = (\"Noto Sans CJK SC\", \"SimHei\""));
+        assert!(!source.contains("Times New Roman"));
     }
 
     #[test]
