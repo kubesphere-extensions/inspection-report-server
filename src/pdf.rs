@@ -180,38 +180,26 @@ pub fn typst_language(language: &str) -> (String, Option<String>) {
     }
 }
 
-const SERIF_FONTS: [&str; 4] = [
-    "Times New Roman",
-    "Noto Serif CJK SC",
-    "Noto Serif SC",
-    "Libertinus Serif",
-];
-const SANS_FONTS: [&str; 5] = [
-    "Times New Roman",
+/// Reports are set in sans throughout, which reads better than serif in
+/// small table text on screen; weights alone set headings apart.
+const FONTS: [&str; 4] = [
     "SimHei",
     "Noto Sans CJK SC",
     "Noto Sans SC",
     "Libertinus Serif",
 ];
 
-/// The font lists, with the template's font tried first.
-fn font_lists(font: Option<&str>) -> String {
-    let list = |fonts: &[&str]| {
-        let mut names: Vec<String> = font.map(typst_string).into_iter().collect();
-        names.extend(fonts.iter().map(|name| typst_string(name)));
-        typst_array(&names)
-    };
-    format!(
-        "#let fonts = (serif: {}, sans: {})",
-        list(&SERIF_FONTS),
-        list(&SANS_FONTS)
-    )
+/// The font list, with the template's font tried first.
+fn font_list(font: Option<&str>) -> String {
+    let mut names: Vec<String> = font.map(typst_string).into_iter().collect();
+    names.extend(FONTS.iter().map(|name| typst_string(name)));
+    format!("#let fonts = {}", typst_array(&names))
 }
 
 const PREAMBLE: &str = r##"#let line-stroke = 1pt + rgb("#cccccc60")
 
 #let report-title(body) = {
-  set text(font: fonts.sans, tracking: 0.1em, size: 18pt)
+  set text(tracking: 0.1em, size: 18pt)
   v(1em)
   body
   v(1em)
@@ -348,7 +336,7 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
             .unwrap_or_else(|| "none".into())
     };
     let mut parts = vec![
-        font_lists(pdf.font.as_deref()),
+        font_list(pdf.font.as_deref()),
         PREAMBLE.to_owned(),
         format!("#set document(title: {})", typst_string(name)),
         format!(
@@ -358,14 +346,14 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
             optional(&pdf.footer),
         ),
         format!(
-            "#set text(lang: {}, region: {}, font: fonts.serif, size: 9pt, fill: rgb(\"#242e42\"))",
+            "#set text(lang: {}, region: {}, font: fonts, size: 9pt, fill: rgb(\"#242e42\"))",
             typst_string(&lang),
             region.as_deref().map(typst_string).unwrap_or_else(|| "none".into()),
         ),
-        "#show strong: it => text(font: fonts.sans, weight: \"semibold\", it.body)".into(),
+        "#show strong: it => text(weight: \"semibold\", it.body)".into(),
         "#set par(spacing: 0.6em)".into(),
         "#set heading(numbering: (..nums) => { let parts = nums.pos(); if parts.len() == 1 { numbering(\"1.\", ..parts) } else { numbering(\"1.1\", ..parts) } })".into(),
-        format!("#show heading: set text(font: fonts.sans, fill: rgb({}))", typst_string(accent)),
+        format!("#show heading: set text(fill: rgb({}))", typst_string(accent)),
         "#show heading.where(level: 1): set text(size: 16pt)".into(),
         "#show heading.where(level: 2): set text(size: 14pt)".into(),
         "#show heading: set block(above: 1.5em)".into(),
@@ -383,7 +371,7 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
             cover.push("#v(2em)".into());
         }
         cover.push(format!(
-            "#align(center, text(font: fonts.sans, size: 26pt, fill: rgb({}), {}))",
+            "#align(center, text(size: 26pt, fill: rgb({}), {}))",
             typst_string(accent),
             typst_string(name)
         ));
@@ -494,9 +482,7 @@ pub(crate) mod tests {
             "\"a\\\"b\\\\c\\nd    e\\u{0001}\""
         );
         let source = typst_source(&sample_document(), "December audit", None);
-        assert!(source.contains(
-            "text(font: fonts.sans, size: 26pt, fill: rgb(\"#242e42\"), \"December audit\")"
-        ));
+        assert!(source.contains("text(size: 26pt, fill: rgb(\"#242e42\"), \"December audit\")"));
         assert!(!source.contains("巡检报告 #1"));
         assert!(source.contains("\"资源 // [x]\""));
         assert!(source.contains("alert(\"异常\")"));
@@ -509,7 +495,7 @@ pub(crate) mod tests {
 
         document.pdf.font = Some("Noto Sans CJK SC".into());
         let source = typst_source(&document, "report", None);
-        assert!(source.contains("#let fonts = (serif: (\"Noto Sans CJK SC\", \"Times New Roman\""));
+        assert!(source.contains("#let fonts = (\"Noto Sans CJK SC\", \"SimHei\""));
     }
 
     #[test]
