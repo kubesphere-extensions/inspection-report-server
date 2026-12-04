@@ -94,5 +94,5 @@ kubectl patch apiservice.service.nexus.kubesphere.io inspection-report \
 - 服务本身不鉴权，必须只让 Nexus 访问：`networkpolicy.yaml` 拒绝其他来源的入站流量，否则集群内任意工作负载都能绕过 Nexus 直接调用写接口，借用服务账号修改或删除模板。集群的 CNI 须支持 NetworkPolicy（如 Calico）；Nexus 的命名空间或 Pod 标签不同时要同步修改。kubelet 探针来自本节点，不受影响。
 - 镜像 `hub.kubesphere.com.cn/kubesphere/inspection-report-server`，支持 amd64 与 arm64；推送 main 时发布 `main`、`sha-<short>`，推送 `v*` tag 时发布 `<version>`、`<major>.<minor>`、`latest`。
 - 默认镜像基于 `gcr.io/distroless/cc-debian13:nonroot`，没有 shell；排查问题时改用同版本加 `-debug` 后缀的镜像（如 `1.2.3-debug`），基于 `debian:trixie-slim`，二进制和字体相同。两者都以 UID 65532 运行。
-- 镜像内置 `fonts-noto-cjk` 以渲染中文 PDF，见 [Dockerfile](Dockerfile)。
+- 镜像内置 `fonts-noto-cjk` 中的黑体（`Noto Sans CJK`，Regular 与 Bold）以渲染中文 PDF，报告全篇使用黑体；宋体（`Noto Serif CJK`）未使用，已从镜像中删除，见 [Dockerfile](Dockerfile)。
 - `fonts.dirs`（默认 `/usr/share/fonts`）下的字体以 mmap 方式加载，目录须只读：映射期间原地修改字体文件（截断或覆写内容）属于未定义行为，可能导致进程崩溃或读到被改动的字体数据；整体替换或删除文件不受影响。
