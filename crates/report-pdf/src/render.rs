@@ -7,19 +7,14 @@
 
 use std::path::{Path, PathBuf};
 
+use report_document::{
+    ReportBlock, ReportDocument, ReportTable, ReportText, logo, logo::LOGO_HEIGHT, paper,
+};
 use typst::{foundations::Bytes, text::Font};
 use typst_as_lib::TypstEngine;
 use typst_layout::PagedDocument;
 
-use crate::{
-    document::{ReportBlock, ReportDocument, ReportTable, ReportText},
-    engine::decode_logo,
-    error::{Error, Result},
-};
-
-/// Height of the logo on the cover, in points; the header shows it at half
-/// that. Logo checks size the SVG filters they bound by it.
-pub const LOGO_HEIGHT: f32 = 36.0;
+use crate::error::{Error, Result};
 
 pub struct PdfRenderer {
     fonts: Vec<Font>,
@@ -43,9 +38,17 @@ impl PdfRenderer {
     }
 
     pub fn render(&self, document: &ReportDocument, name: &str) -> Result<Vec<u8>> {
+        // Documents arrive over the network, so their PDF options are
+        // checked here as the template service checks a template's.
+        if !paper::is_paper(&document.pdf.paper) {
+            return Err(Error::InvalidDocument {
+                message: format!("{} is not a paper name", document.pdf.paper),
+            });
+        }
         let logo = match &document.pdf.logo {
             Some(uri) => Some(
-                decode_logo(uri, self.max_logo_bytes).map_err(|message| Error::Pdf { message })?,
+                logo::check_logo(uri, self.max_logo_bytes)
+                    .map_err(|message| Error::InvalidDocument { message })?,
             ),
             None => None,
         };
@@ -64,11 +67,13 @@ impl PdfRenderer {
             engine
                 .compile("main.typ")
                 .output
-                .map_err(|error| Error::Pdf {
+                .map_err(|error| Error::Render {
                     message: format!("{error:?}"),
                 })?;
-        typst_pdf::pdf(&compiled, &typst_pdf::PdfOptions::default()).map_err(|error| Error::Pdf {
-            message: format!("{error:?}"),
+        typst_pdf::pdf(&compiled, &typst_pdf::PdfOptions::default()).map_err(|error| {
+            Error::Render {
+                message: format!("{error:?}"),
+            }
         })
     }
 }
@@ -420,9 +425,10 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
+    use report_document::{PdfOptions, REPORT_DOCUMENT_VERSION, TemplateRef};
+
     use super::*;
-    use crate::document::{PdfOptions, REPORT_DOCUMENT_VERSION, TemplateRef};
 
     pub fn sample_document() -> ReportDocument {
         ReportDocument {
@@ -530,5 +536,94 @@ pub(crate) mod tests {
         let renderer = PdfRenderer::new(&[], 1 << 20);
         let pdf = renderer.render(&sample_document(), "report").unwrap();
         assert!(pdf.starts_with(b"%PDF"));
+    }
+
+    /// An SVG logo of 10 by 10 units holding `body`.
+    fn svg_logo(body: &str) -> String {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">{body}</svg>"#
+        )
+    }
+
+    /// A group whose filter covers `side` by `side` units, however small the
+    /// logo shows it.
+    fn filtered_region(side: u32) -> String {
+        format!(
+            r#"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="{side}" height="{side}"><feFlood flood-color="red"/></filter><g filter="url(#f)"><rect width="10" height="10"/></g>"#
+        )
+    }
+
+    /// The width and height of each image a PDF holds, as its dictionaries
+    /// state them.
+    fn pdf_image_sizes(pdf: &[u8]) -> Vec<(u64, u64)> {
+        let text = String::from_utf8_lossy(pdf);
+        let number = |text: &str| -> u64 {
+            let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().unwrap()
+        };
+        let mut sizes: Vec<_> = text
+            .split("/Width ")
+            .skip(1)
+            .map(|rest| (number(rest), number(rest.split("/Height ").nth(1).unwrap())))
+            .collect();
+        sizes.dedup();
+        sizes
+    }
+
+    #[test]
+    fn bounds_filters_by_what_export_rasterizes() {
+        use base64::Engine as _;
+        let renderer = PdfRenderer::new(&[], 1 << 20);
+        for body in [
+            filtered_region(100),
+            // Shown smaller, rasterized smaller.
+            format!(r#"<g transform="scale(0.001)">{}</g>"#, filtered_region(10_000)),
+            // At most 5000 pixels a side.
+            r#"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="10000" height="10"><feFlood flood-color="red"/></filter><g filter="url(#f)"><rect width="10" height="10"/></g>"#.to_owned(),
+            // Isolated groups, masks and patterns draw into streams of their
+            // own, which do not know how small the logo shows.
+            format!(r#"<g transform="scale(0.1)"><g opacity="0.5">{}</g></g>"#, filtered_region(100)),
+            format!(
+                r#"<mask id="m"><g transform="scale(0.1)">{}</g></mask><g mask="url(#m)"><rect width="10" height="10"/></g>"#,
+                filtered_region(100)
+            ),
+            format!(
+                r#"<pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse">{}</pattern><rect width="10" height="10" fill="url(#p)"/>"#,
+                filtered_region(100)
+            ),
+            r#"<filter id="s"><feGaussianBlur stdDeviation="1"/></filter><g filter="url(#s)"><rect width="10" height="10"/></g>"#.to_owned(),
+        ] {
+            let svg = svg_logo(&body);
+            let estimate = logo::svg_filter_pixels(&svg);
+            let mut document = sample_document();
+            document.pdf.cover = true;
+            document.pdf.logo = Some(format!(
+                "data:image/svg+xml;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&svg)
+            ));
+            let pdf = renderer.render(&document, "report").unwrap();
+            let sizes = pdf_image_sizes(&pdf);
+            assert_eq!(sizes.len(), 1, "{body}: {sizes:?}");
+            let (width, height) = sizes[0];
+            assert_eq!(estimate, (width * height) as f64, "{body}: {width}x{height}");
+        }
+    }
+
+    #[test]
+    fn knows_the_paper_names_typst_does() {
+        use typst::foundations::{CastInfo, Reflect, Value};
+        fn names(info: &CastInfo, out: &mut Vec<String>) {
+            match info {
+                CastInfo::Value(Value::Str(name), _) => out.push(name.to_string()),
+                CastInfo::Union(infos) => infos.iter().for_each(|info| names(info, out)),
+                _ => {}
+            }
+        }
+        let mut typst = Vec::new();
+        names(&<typst::layout::Paper as Reflect>::input(), &mut typst);
+        typst.sort();
+        let mut ours: Vec<String> = paper::PAPERS.iter().map(|name| name.to_string()).collect();
+        ours.sort();
+        assert_eq!(ours, typst);
     }
 }

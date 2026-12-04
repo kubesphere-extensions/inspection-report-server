@@ -1,0 +1,16 @@
+# Configuration of the PDF renderer. Copy to ./config.yaml or
+# /etc/report-pdf/config.yaml. Every key can also be set as an environment
+# variable, such as APP_SERVER__PORT or APP_RENDER__MAX_CONCURRENT.
+server:
+  host: 0.0.0.0
+  port: 8080
+  # Largest request body: a report document with its logo.
+  max_body_bytes: 16777216
+render:
+  # PDFs compiled at once; more wait. 0 means one per CPU.
+  max_concurrent: 0
+  # Size of a decoded logo, as the template service bounds it.
+  max_logo_bytes: 524288
+fonts:
+  # Searched besides Typst's embedded fonts, such as the image's CJK fonts.
+  dirs: [/usr/share/fonts]

@@ -1,15 +1,25 @@
-[package]
-name = "inspection-report-server"
+[workspace]
+resolver = "3"
+members = ["crates/report-document", "crates/report-pdf", "crates/report-template"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+report-document = { path = "crates/report-document" }
+report-pdf = { path = "crates/report-pdf" }
 arc-swap = "1.9.5"
 axum = "0.8.9"
 base64 = "0.23.1"
+bytes = "1"
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 figment = { version = "0.10.19", features = ["env", "yaml"] }
 futures = "0.3.34"
+http = "1.5.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
 # The versions Typst uses, to check logos without Typst's process-wide memo.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 k8s-openapi = { version = "0.29.0", features = ["latest"] }
@@ -24,6 +34,7 @@ serde_json = "1.0.154"
 serde_yaml = "0.9.34"
 snafu = "0.9.2"
 tokio = { version = "1.54.1", features = ["full"] }
+tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
@@ -34,14 +45,9 @@ typst-layout = "=0.15.1"
 typst-pdf = "=0.15.1"
 usvg = { version = "0.47.0", default-features = false }
 
-[dev-dependencies]
-http = "1.5.0"
-http-body-util = "0.1.5"
-tower = { version = "0.5.3", features = ["util"] }
-
-# Smaller and faster release binary for the image: drop symbols and let LTO
-# remove code unused across crates. Panics still unwind, so a panicking
-# request handler does not take the server down.
+# Smaller and faster release binaries for the images: drop symbols and let
+# LTO remove code unused across crates. Panics still unwind, so a panicking
+# request handler does not take a server down.
 [profile.release]
 strip = true
 lto = "fat"

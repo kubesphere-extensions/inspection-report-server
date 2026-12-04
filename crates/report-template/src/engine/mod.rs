@@ -9,23 +9,20 @@ pub mod helpers;
 use std::{
     cell::Cell,
     collections::BTreeMap,
-    io::Cursor,
-    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
-use base64::Engine as _;
 use minijinja::{
     Environment, ErrorKind, UndefinedBehavior, Value,
     value::{Kwargs, Serde, ValueKind, merge_maps},
 };
+use report_document::{
+    DescriptionItem, Notice, PdfOptions, RENDER_TIMEOUT_NOTICE, REPORT_DOCUMENT_VERSION,
+    ReportBlock, ReportDocument, ReportTable, ReportText, TemplateRef, logo, paper,
+};
 
 use crate::{
     context::DataContext,
-    document::{
-        DescriptionItem, Notice, PdfOptions, RENDER_TIMEOUT_NOTICE, REPORT_DOCUMENT_VERSION,
-        ReportBlock, ReportDocument, ReportTable, ReportText, TemplateRef,
-    },
     error::TemplateIssue,
     template::{
         BlockTemplate, Level, LineTemplate, ReportTemplate, TEMPLATE_VERSION, Vars, is_identifier,
@@ -119,7 +116,7 @@ impl Engine {
             checker.text(subtitle, &format!("subtitles[{index}]"));
         }
         let pdf = &template.pdf;
-        if pdf.paper.parse::<typst::layout::Paper>().is_err() {
+        if !paper::is_paper(&pdf.paper) {
             checker.issue(
                 "pdf.paper",
                 format!(
@@ -153,9 +150,8 @@ impl Engine {
         ] {
             checker.optional_text(value, path);
         }
-        if let Some(logo) = &pdf.logo
-            && let Err(message) = decode_logo(logo, self.limits.max_logo_bytes)
-                .and_then(|(extension, bytes)| check_image(extension, bytes))
+        if let Some(uri) = &pdf.logo
+            && let Err(message) = logo::check_logo(uri, self.limits.max_logo_bytes)
         {
             checker.issue("pdf.logo", message);
         }
@@ -363,272 +359,6 @@ fn expression_source(source: &str) -> &str {
 
 fn is_literal(source: &str) -> bool {
     !source.contains("{{") && !source.contains("{%") && !source.contains("{#")
-}
-
-/// Decodes a `data:` URI logo, checking its type and size.
-pub fn decode_logo(uri: &str, max_bytes: usize) -> Result<(&'static str, Vec<u8>), String> {
-    let rest = uri
-        .strip_prefix("data:")
-        .ok_or_else(|| "the logo must be a data: URI".to_owned())?;
-    let (meta, data) = rest
-        .split_once(',')
-        .ok_or_else(|| "the logo data URI has no data".to_owned())?;
-    let extension = match meta {
-        "image/png;base64" => "png",
-        "image/jpeg;base64" => "jpg",
-        "image/svg+xml;base64" => "svg",
-        _ => return Err("the logo must be a base64 PNG, JPEG or SVG".to_owned()),
-    };
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data.trim())
-        .map_err(|error| format!("the logo is not valid base64: {error}"))?;
-    if bytes.len() > max_bytes {
-        return Err(format!(
-            "the logo has {} bytes, more than the limit of {max_bytes}",
-            bytes.len()
-        ));
-    }
-    Ok((extension, bytes))
-}
-
-/// Largest width and height of a logo, in pixels.
-pub const MAX_LOGO_SIDE: u32 = 4096;
-
-/// Most pixels exporting a logo may take: those of the images it decodes
-/// and of the SVG filters it rasterizes, together.
-pub const MAX_LOGO_PIXELS: u64 = MAX_LOGO_SIDE as u64 * MAX_LOGO_SIDE as u64;
-
-/// How much krilla, Typst's PDF backend, scales up the region of an SVG
-/// filter it rasterizes, beyond the scale the region shows at.
-const FILTER_RASTER_SCALE: f32 = 4.0;
-
-/// Most pixels krilla rasterizes a filtered region to on either side.
-const FILTER_RASTER_SIDE: f32 = 5000.0;
-
-/// How much larger than its canvas resvg lets a layer grow, by area.
-const RESVG_LAYER_AREA: f64 = 25.0;
-
-const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
-
-/// Fails unless the logo decodes as the image its data URI declares and
-/// exports within its pixel budget, so a broken logo is found on load
-/// rather than on every export. It decodes with bounded memory and keeps
-/// nothing: Typst's decoders memoize for the whole process, and previews
-/// would pile up their logos there.
-fn check_image(extension: &str, bytes: Vec<u8>) -> Result<(), String> {
-    let format = match extension {
-        "svg" => return parse_svg(&bytes).map(drop),
-        "png" => image::ImageFormat::Png,
-        _ => image::ImageFormat::Jpeg,
-    };
-    decode_raster(format, &bytes)
-        .map(drop)
-        .map_err(|error| format!("the logo is not a readable {extension} image: {error}"))
-}
-
-/// Decodes an image no larger than a logo may be, returning its pixels.
-fn decode_raster(format: image::ImageFormat, bytes: &[u8]) -> Result<u64, String> {
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_LOGO_SIDE);
-    limits.max_image_height = Some(MAX_LOGO_SIDE);
-    limits.max_alloc = Some(MAX_LOGO_PIXELS * 4);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|error| error.to_string())?;
-    Ok(u64::from(image.width()) * u64::from(image.height()))
-}
-
-/// Parses an SVG logo the way Typst exports it, never reading the files it
-/// names. Compressed SVG inflates without a bound, so it is refused, also
-/// in the images an SVG embeds, and Typst never sees it on export. krilla
-/// decodes the embedded images and rasterizes filters, so they share the
-/// pixel budget of a logo.
-fn parse_svg(bytes: &[u8]) -> Result<usvg::Tree, String> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| "the logo is not SVG text; compressed SVG is not accepted".to_owned())?;
-    // Pixels of the embedded images so far, or why one is refused.
-    let embedded = Mutex::new(Ok(0));
-    let tree = {
-        let options = usvg::Options {
-            resources_dir: None,
-            image_href_resolver: usvg::ImageHrefResolver {
-                resolve_data: Box::new(|mime, data, options| {
-                    let mut cost = embedded.lock().unwrap_or_else(PoisonError::into_inner);
-                    let spent = *cost.as_ref().ok()?;
-                    *cost = embedded_pixels(mime, &data).map(|pixels| spent + pixels);
-                    if cost.as_ref().is_ok_and(|pixels| *pixels > MAX_LOGO_PIXELS) {
-                        *cost = Err(format!(
-                            "the images the logo embeds have more than {MAX_LOGO_PIXELS} pixels"
-                        ));
-                    }
-                    if cost.is_err() {
-                        return None;
-                    }
-                    drop(cost);
-                    (usvg::ImageHrefResolver::default_data_resolver())(mime, data, options)
-                }),
-                resolve_string: Box::new(|_, _| None),
-            },
-            ..usvg::Options::default()
-        };
-        usvg::Tree::from_str(text, &options)
-            .map_err(|error| format!("the logo is not a readable svg image: {error}"))?
-    };
-    let embedded = embedded
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner)?;
-    // Points per SVG unit at the largest size a report shows the logo.
-    let shown = crate::pdf::LOGO_HEIGHT / tree.size().height();
-    let filters = filter_pixels(tree.root(), usvg::Transform::from_scale(shown, shown));
-    if embedded as f64 + filters > MAX_LOGO_PIXELS as f64 {
-        return Err(format!(
-            "the logo needs more than {MAX_LOGO_PIXELS} pixels for its images and filters"
-        ));
-    }
-    Ok(tree)
-}
-
-/// Pixels krilla decodes for an image an SVG logo embeds. usvg reads the
-/// rest as nested SVG, whose filters count with the others, or skips it.
-fn embedded_pixels(mime: &str, data: &[u8]) -> Result<u64, String> {
-    use image::ImageFormat::{Gif, Jpeg, Png, WebP};
-    if data.starts_with(&GZIP_MAGIC) {
-        return Err("the logo embeds a compressed SVG, which is not accepted".to_owned());
-    }
-    let format = match mime {
-        "image/jpg" | "image/jpeg" => Jpeg,
-        "image/png" => Png,
-        "image/gif" => Gif,
-        "image/webp" => WebP,
-        "text/plain" => match image::guess_format(data) {
-            Ok(format @ (Jpeg | Png | Gif | WebP)) => format,
-            _ => return Ok(0),
-        },
-        _ => return Ok(0),
-    };
-    decode_raster(format, data)
-        .map_err(|error| format!("the logo embeds an image that is not readable: {error}"))
-}
-
-/// Pixels krilla rasterizes to export the filters of a group and of all it
-/// holds, as `krilla-svg` draws them. `ts` is the transform of the content
-/// stream the group draws into: krilla scales a filtered region by how
-/// large it shows there, and starts a stream with no transform for an
-/// isolated group, a mask, a clip path it cannot express natively and a
-/// pattern.
-fn filter_pixels(group: &usvg::Group, ts: usvg::Transform) -> f64 {
-    if !group.filters().is_empty() {
-        return rasterized_filter_pixels(group, ts);
-    }
-    let mut pixels = 0.0;
-    if let Some(clip_path) = group.clip_path() {
-        pixels += clip_path_filter_pixels(clip_path);
-    }
-    if let Some(mask) = group.mask() {
-        pixels += mask_filter_pixels(mask);
-    }
-    let isolated = group.isolate()
-        || group.opacity() != usvg::Opacity::ONE
-        || group.mask().is_some()
-        || group.blend_mode() != usvg::BlendMode::Normal;
-    let ts = if isolated {
-        usvg::Transform::identity()
-    } else {
-        ts.pre_concat(group.transform())
-    };
-    for node in group.children() {
-        match node {
-            usvg::Node::Group(child) => pixels += filter_pixels(child, ts),
-            usvg::Node::Image(image) => {
-                if let usvg::ImageKind::SVG(tree) = image.kind() {
-                    pixels += filter_pixels(tree.root(), ts);
-                }
-            }
-            // Patterns, each drawn in a stream of its own.
-            usvg::Node::Path(_) | usvg::Node::Text(_) => node.subroots(|root| {
-                pixels += filter_pixels(root, usvg::Transform::identity());
-            }),
-        }
-    }
-    pixels
-}
-
-fn clip_path_filter_pixels(clip_path: &usvg::ClipPath) -> f64 {
-    filter_pixels(clip_path.root(), clip_path.transform())
-        + clip_path.clip_path().map_or(0.0, clip_path_filter_pixels)
-}
-
-fn mask_filter_pixels(mask: &usvg::Mask) -> f64 {
-    filter_pixels(mask.root(), usvg::Transform::identity())
-        + mask.mask().map_or(0.0, mask_filter_pixels)
-}
-
-/// Pixels of the image krilla rasterizes a filtered group into with resvg,
-/// and of the filters resvg rasterizes within it.
-fn rasterized_filter_pixels(group: &usvg::Group, ts: usvg::Transform) -> f64 {
-    let bbox = group.layer_bounding_box();
-    // krilla takes the bounding box through the stream's transform and then
-    // through the group's, keeping the axis-aligned box each time, rather
-    // than through the two composed. Doing the same keeps the estimate equal
-    // to what it rasterizes, also under rotation and skew.
-    let (Some(region), Some(shown)) = (
-        bbox.transform(group.transform()),
-        bbox.transform(ts)
-            .and_then(|shown| shown.transform(group.transform())),
-    ) else {
-        return 0.0;
-    };
-    let scale = ((shown.width() / region.width()).max(shown.height() / region.height())
-        * FILTER_RASTER_SCALE)
-        .min(FILTER_RASTER_SIDE / region.width())
-        .min(FILTER_RASTER_SIDE / region.height());
-    let canvas =
-        f64::from((region.width() * scale).round()) * f64::from((region.height() * scale).round());
-    let ts = usvg::Transform::from_scale(scale, scale).pre_concat(group.transform());
-    canvas + held_filter_pixels(group, ts, canvas)
-}
-
-/// Pixels resvg rasterizes for the filters of a group and of all it holds,
-/// drawing it with `ts` onto a canvas of `canvas` pixels: each filtered
-/// region as large as it shows, but at most what resvg lets a layer take.
-fn nested_filter_pixels(group: &usvg::Group, ts: usvg::Transform, canvas: f64) -> f64 {
-    let ts = ts.pre_concat(group.transform());
-    let mut pixels = 0.0;
-    if !group.filters().is_empty()
-        && let Some(region) = group.layer_bounding_box().transform(ts)
-    {
-        pixels +=
-            (f64::from(region.width()) * f64::from(region.height())).min(RESVG_LAYER_AREA * canvas);
-    }
-    pixels + held_filter_pixels(group, ts, canvas)
-}
-
-/// Pixels resvg rasterizes for the filters a group holds, drawn with `ts`
-/// including the group's own transform: in its masks, however deep they
-/// nest, in the images of its filters and in its children. resvg draws clip
-/// paths as bare shapes, so their filters cost nothing.
-fn held_filter_pixels(group: &usvg::Group, ts: usvg::Transform, canvas: f64) -> f64 {
-    let mut pixels = 0.0;
-    let mut mask = group.mask();
-    while let Some(current) = mask {
-        pixels += nested_filter_pixels(current.root(), ts, canvas);
-        mask = current.mask();
-    }
-    for filter in group.filters() {
-        for primitive in filter.primitives() {
-            if let usvg::filter::Kind::Image(image) = primitive.kind() {
-                pixels += nested_filter_pixels(image.root(), ts, canvas);
-            }
-        }
-    }
-    for node in group.children() {
-        match node {
-            usvg::Node::Group(child) => pixels += nested_filter_pixels(child, ts, canvas),
-            // Patterns, nested SVG and the shapes of text.
-            _ => node.subroots(|root| pixels += nested_filter_pixels(root, ts, canvas)),
-        }
-    }
-    pixels
 }
 
 /// Collects the problems of a template found without data.

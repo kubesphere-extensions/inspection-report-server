@@ -1,9 +1,13 @@
 //! JSON Schemas of the contracts, checked into `schemas/`. Regenerate them
 //! with `UPDATE_SCHEMAS=1 cargo test schemas_are_current`.
 
+use report_document::{
+    ReportDocument,
+    request::{PdfError, PdfRequest},
+};
+
 use crate::{
     context::DataContext,
-    document::ReportDocument,
     server::{
         ContextBody, CreateTemplateBody, DefaultTemplateBody, ExportBody, PreviewBody, ReportBody,
         UpdateTemplateBody,
@@ -52,6 +56,14 @@ pub fn schemas() -> Vec<(&'static str, serde_json::Value)> {
                 .expect("schema serializes"),
         ),
         (
+            "pdf-request.schema.json",
+            serde_json::to_value(schemars::schema_for!(PdfRequest)).expect("schema serializes"),
+        ),
+        (
+            "pdf-error.schema.json",
+            serde_json::to_value(schemars::schema_for!(PdfError)).expect("schema serializes"),
+        ),
+        (
             "template-default-request.schema.json",
             serde_json::to_value(schemars::schema_for!(DefaultTemplateBody))
                 .expect("schema serializes"),
@@ -67,7 +79,7 @@ mod tests {
 
     #[test]
     fn schemas_are_current() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
         let update = std::env::var_os("UPDATE_SCHEMAS").is_some();
         for (name, schema) in schemas() {
             let text = format!("{}\n", serde_json::to_string_pretty(&schema).unwrap());

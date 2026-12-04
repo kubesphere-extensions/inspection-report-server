@@ -21,7 +21,7 @@ pub struct Config {
     pub server: ServerConfig,
     pub templates: TemplatesConfig,
     pub render: RenderConfig,
-    pub fonts: FontsConfig,
+    pub pdf: PdfConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,18 +139,25 @@ impl RenderConfig {
     }
 }
 
+/// The PDF renderer exports reach, deployed once with Nexus.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FontsConfig {
-    /// Directories searched for fonts besides the embedded ones, such as
-    /// the CJK fonts of the image.
-    pub dirs: Vec<PathBuf>,
+pub struct PdfConfig {
+    /// Base `http://` URL of the renderer.
+    pub url: String,
+    /// Time an export waits for its PDF, queueing at the renderer included;
+    /// longer fails with 503.
+    pub timeout_seconds: u64,
 }
 
-impl Default for FontsConfig {
+/// Where Nexus deploys the PDF renderer.
+pub const DEFAULT_PDF_URL: &str = "http://report-pdf.kubesphere-nexus-system.svc:8080";
+
+impl Default for PdfConfig {
     fn default() -> Self {
         Self {
-            dirs: vec!["/usr/share/fonts".into()],
+            url: DEFAULT_PDF_URL.into(),
+            timeout_seconds: 60,
         }
     }
 }

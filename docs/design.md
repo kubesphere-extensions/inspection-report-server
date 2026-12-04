@@ -4,7 +4,7 @@
 
 状态：第一期的报告服务已实现（求值引擎、数据规范化、内置 `generic` 与随部署清单下发的 `customized` 模板、JSON Schema、PDF、ConfigMap watch、限制、报告与预览接口），已以 `APIService` 注册到 Nexus；第二期的模板写接口与默认模板接口已实现；控制台尚未改为提交记录数据，`generic` 与 `customized` 尚未用真实巡检记录核对。模板的写法见[报告模板编写指南](./templates.md)。
 
-已确定但尚未实现：拆分为 PDF 渲染服务与报告模板服务，集群巡检支持租户模板，模板改存 CRD，见[拆分与租户模板（规划）](#拆分与租户模板规划)。其余章节描述现状，与规划冲突处已注明。术语见 [CONTEXT.md](../CONTEXT.md)。
+已拆分为报告模板服务与 PDF 渲染服务（交付第 1 步，Nexus Chart 尚未加入 PDF 渲染服务）；集群巡检的租户模板与模板改存 CRD 已确定但尚未实现，见[拆分与租户模板（规划）](#拆分与租户模板规划)。其余章节描述现状，与规划冲突处已注明；下文的「报告服务」指报告模板服务，PDF 由 PDF 渲染服务生成。术语见 [CONTEXT.md](../CONTEXT.md)。
 
 ## 背景
 
@@ -47,18 +47,18 @@ Nexus Console ──① 读取记录、巡检任务、type=json 原始结果─�
       └──② 提交 { task, plan, results } ──▶ Nexus（APIService 转发）
                                                   │
                                                   ▼
-                                    inspection-report-server（Rust）
-                                                  │ watch / 读写
-                                                  ▼
-                                    带 label 的 ConfigMap（自定义模板，含随部署下发的 customized）
-                                    + 镜像内置 generic
+                                    inspection-report-server（报告模板服务）
+                                       │ watch / 读写            │ ③ 导出：POST /pdf { name, document }
+                                       ▼                         ▼
+          带 label 的 ConfigMap（自定义模板，         report-pdf（PDF 渲染服务，
+          含随部署下发的 customized）+ 镜像内置 generic     随 Nexus 部署，集群内访问）
 ```
 
-报告服务保持独立：不调用 Nexus 巡检 API 或其他服务，记录数据由控制台从 Nexus 巡检 API 读取后原样提交（KubeEye 原始对象，不做转换）。报告服务的职责：
+报告服务不调用 Nexus 巡检 API，只在导出时调用 PDF 渲染服务；记录数据由控制台从 Nexus 巡检 API 读取后原样提交（KubeEye 原始对象，不做转换）。报告服务的职责：
 
 - 把提交的记录、巡检任务与各集群的原始结果规范化为数据上下文。
 - 按模板求值，输出 `ReportDocument`。
-- 从 `ReportDocument` 生成 Typst 并编译 PDF。
+- 导出时把 `ReportDocument` 交给 PDF 渲染服务，由它生成 Typst 并编译 PDF（[ADR 0001](./adr/0001-split-at-the-report-document.md)）。PDF 渲染服务不可达、超时或不接受文档版本时，导出返回 503。
 - 维护模板：内置模板、ConfigMap 中的自定义模板、校验、回退与平台默认模板。
 - 资源限制。
 
@@ -116,7 +116,9 @@ YAML 描述结构，表达式使用 [MiniJinja](https://github.com/mitsuhiko/min
 
 版式固定，模板只提供参数：纸张（保存时按 Typst 的纸张名校验）、主色、字体（`pdf.font`，镜像已有字体，排在内置字体之前，缺字时由内置字体补足）、logo（data URI，大小有上限）、单位名称、页眉页脚文字、是否生成封面与目录。报告内容以 Typst 字符串字面量写入，不作为 Typst 标记解析。
 
-启动时加载 Typst 内置字体和 `fonts.dirs` 下的字体。目录中的字体文件以 mmap 映射而不读入堆内存：Noto CJK 这类字体集单个文件有几十 MB，映射后只有 Typst 实际访问的页（解析字体表、首次使用时计算哈希、导出时取字形）进入内存，且属于可回收、可共享的页缓存。代价是字体目录必须只读：映射期间原地修改文件（截断或覆写内容）违反 `Mmap::map` 的安全约定，截断会使进程收到 SIGBUS，覆写会改动 Typst 视为不可变的字节。
+版式与字体都在 PDF 渲染服务中；报告模板服务的镜像不带 Typst 与字体，保存模板时按 `report-document` 中与 Typst 一致的纸张名单校验纸张。PDF 渲染服务按保存模板时同样的规则再检查收到的纸张与 logo，因为文档经网络传入。
+
+PDF 渲染服务启动时加载 Typst 内置字体和 `fonts.dirs` 下的字体。目录中的字体文件以 mmap 映射而不读入堆内存：Noto CJK 这类字体集单个文件有几十 MB，映射后只有 Typst 实际访问的页（解析字体表、首次使用时计算哈希、导出时取字形）进入内存，且属于可回收、可共享的页缓存。代价是字体目录必须只读：映射期间原地修改文件（截断或覆写内容）违反 `Mmap::map` 的安全约定，截断会使进程收到 SIGBUS，覆写会改动 Typst 视为不可变的字节。
 
 ## 数据上下文
 
@@ -247,7 +249,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 ## 验证
 
-- 现状：`tests/report_templates.rs` 以手工构造的 cmft 风格记录为夹具，逐格对比 `deploy/templates/customized.yaml` 与控制台 TypeScript 实现在同一数据上的输出（单位、舍入、etcd 无数据时的回退、最高使用率的取舍），`generic` 对比概览与各类型区块。`tests/api.rs` 以提交的记录数据覆盖接口、模板选择、请求校验与大小上限、PDF 导出与预览。
+- 现状：`crates/report-template/tests/report_templates.rs` 以手工构造的 cmft 风格记录为夹具，逐格对比 `deploy/templates/customized.yaml` 与控制台 TypeScript 实现在同一数据上的输出（单位、舍入、etcd 无数据时的回退、最高使用率的取舍），`generic` 对比概览与各类型区块。`crates/report-template/tests/api.rs` 以提交的记录数据覆盖接口、模板选择、请求校验与大小上限、经进程内 PDF 渲染服务的导出与预览，以及 PDF 渲染服务不可用时的 503；`crates/report-pdf/tests/api.rs` 覆盖 PDF 渲染服务的版本、请求与文档检查。
 - 待完成：从真实集群采集若干份 cmft 规则的 `type=json` 原始结果替换手工夹具，预期值取 KubeEye `customized` 视图经控制台现有组装逻辑得到的报告文档。删除控制台前端实现前必须通过。
 - 模板引擎覆盖：表达式原生类型、`when`/`forEach`/`vars`、多语言回退、积木级错误、资源上限、加载失败回退。
 
@@ -307,6 +309,6 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 ### 交付
 
-1. 拆出 PDF 渲染服务，对外行为不变；Nexus Chart 加入 PDF 渲染服务。
+1. 拆出 PDF 渲染服务，对外行为不变（本仓库已完成；清单见 `deploy/report-pdf/`）；Nexus Chart 加入 PDF 渲染服务（未完成）。
 2. 模板存储改为 CRD，默认模板改为指针，记录创建者与修改者。
 3. 租户路由、租户模板与 `{scope, name}` 引用；services-museum 拆出 `platform-inspection` 与 `cluster-inspection` 两个 Chart。

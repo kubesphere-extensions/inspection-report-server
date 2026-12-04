@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use inspection_report_server::{
+use report_template::{
     config::Config,
     engine::Engine,
     error::{Error, Result},
-    pdf::PdfRenderer,
+    pdf::PdfClient,
     server::{AppState, DELIVERY_TIMEOUT, router},
     template::{
         registry::{CustomSource, Registry, watch},
@@ -45,11 +45,10 @@ async fn main() -> Result<()> {
         registry.set_ready();
     }
 
-    let fonts = config.fonts.dirs.clone();
-    let max_logo_bytes = config.render.max_logo_bytes;
-    let pdf = tokio::task::spawn_blocking(move || PdfRenderer::new(&fonts, max_logo_bytes))
-        .await
-        .map_err(|error| Error::internal(format!("loading fonts failed: {error}")))?;
+    let pdf = PdfClient::new(
+        &config.pdf.url,
+        std::time::Duration::from_secs(config.pdf.timeout_seconds),
+    )?;
 
     let state = AppState {
         engine,
@@ -63,7 +62,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&address)
         .await
         .map_err(|error| Error::internal(format!("cannot listen on {address}: {error}")))?;
-    tracing::info!(%address, %base_path, "inspection report server is listening");
+    tracing::info!(%address, %base_path, pdf = %config.pdf.url, "inspection report server is listening");
     axum::serve(
         listener,
         router(state, &base_path, config.server.max_body_bytes),

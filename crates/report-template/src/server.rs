@@ -13,16 +13,19 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use report_document::{
+    ReportDocument, TemplateRef,
+    request::{PdfRequest, check_name},
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tower_http::trace::TraceLayer;
 
 use crate::{
     context::{self, ContextInput, DataContext},
-    document::{ReportDocument, TemplateRef},
     engine::{Engine, RenderInput, filters::parse_offset},
     error::{Error, Result, TemplateIssue},
-    pdf::PdfRenderer,
+    pdf::PdfClient,
     record::RecordInput,
     template::{
         FALLBACK_TEMPLATE, ReportTemplate, is_builtin_name,
@@ -34,7 +37,7 @@ use crate::{
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub registry: Arc<Registry>,
-    pub pdf: Arc<PdfRenderer>,
+    pub pdf: Arc<PdfClient>,
     /// Where custom templates are written; template writes fail without it.
     pub store: Option<Arc<dyn TemplateStore>>,
     /// How long a template write waits for the watch to deliver it, such
@@ -249,12 +252,9 @@ async fn export_report(
     State(state): State<Shared>,
     JsonBody(body): JsonBody<ExportBody>,
 ) -> Result<Response> {
-    let name = body.name.trim().to_owned();
-    if name.is_empty() || name.chars().count() > 200 {
-        return Err(Error::bad_request(
-            "the report name must have 1 to 200 characters",
-        ));
-    }
+    let name = check_name(&body.name)
+        .map_err(Error::bad_request)?
+        .to_owned();
     let ReportBody {
         record,
         options,
@@ -275,12 +275,14 @@ async fn export_report(
         return Err(Error::NothingToExport { name: task });
     }
     let document = report(&state, template.as_deref(), context).await?;
-    let renderer = state.pdf.clone();
-    let pdf_name = name.clone();
     let has_errors = document.blocks.iter().any(|block| block.has_error());
-    let pdf = tokio::task::spawn_blocking(move || renderer.render(&document, &pdf_name))
-        .await
-        .map_err(|error| Error::internal(format!("rendering the PDF failed: {error}")))??;
+    let pdf = state
+        .pdf
+        .render(&PdfRequest {
+            name: name.clone(),
+            document,
+        })
+        .await?;
     let mut response = (StatusCode::OK, pdf).into_response();
     let headers = response.headers_mut();
     headers.insert(

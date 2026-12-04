@@ -38,7 +38,7 @@
 
 | 类别 | 来源 | 特点与适用场景 |
 | --- | --- | --- |
-| 内置兜底模板 `generic` | 编译进服务镜像（[`src/template/builtin/generic.yaml`](../src/template/builtin/generic.yaml)） | 只读，不可修改或删除，同名 ConfigMap 会被忽略。适用于任何规则组；当未配置默认模板、自定义模板加载失败或本地无 Kubernetes 运行时作为兜底。 |
+| 内置兜底模板 `generic` | 编译进服务镜像（[`crates/report-template/src/template/builtin/generic.yaml`](../crates/report-template/src/template/builtin/generic.yaml)） | 只读，不可修改或删除，同名 ConfigMap 会被忽略。适用于任何规则组；当未配置默认模板、自定义模板加载失败或本地无 Kubernetes 运行时作为兜底。 |
 | 随部署下发的模板 `customized` | 位于 [`deploy/templates/customized.yaml`](../deploy/templates/customized.yaml)，由 `deploy/kustomization.yaml` 生成同名 ConfigMap | 不编译进镜像（`builtin: false`），依赖 `cmft` 规则组（集群健康看板）。各环境可在 Kustomize overlay 中删除、替换或补充。 |
 | 自定义模板 | 报告服务所在命名空间（默认 `service-inspection`）下带 `inspection.nexus.kubesphere.io/report-template: "true"` 标签的 ConfigMap | ConfigMap 名称即模板名，内容放在 `data["template.yaml"]`。可通过写接口、`kubectl`/Helm 或 Kustomize overlay 管理，变更秒级生效。 |
 
@@ -539,7 +539,7 @@ vars:
 
 #### 配方 4：按 `scope` 动态适配标题层级
 
-集群巡检（`scope == 'cluster'`）包含多个业务集群，集群名占 1 级标题、表格用 2 级标题；平台巡检（`scope == 'platform'`）针对 global 集群，不显示集群分组标题、表格直接升为 1 级标题（见 [`src/template/builtin/generic.yaml`](../src/template/builtin/generic.yaml)）：
+集群巡检（`scope == 'cluster'`）包含多个业务集群，集群名占 1 级标题、表格用 2 级标题；平台巡检（`scope == 'platform'`）针对 global 集群，不显示集群分组标题、表格直接升为 1 级标题（见 [`crates/report-template/src/template/builtin/generic.yaml`](../crates/report-template/src/template/builtin/generic.yaml)）：
 
 ```yaml
 vars:
@@ -684,7 +684,13 @@ jq -n --slurpfile t task.json --slurpfile p plan.json --slurpfile r results.json
 
 ```bash
 cp examples/config.yaml config.yaml
-APP_TEMPLATES__DIR=./my-templates cargo run
+APP_TEMPLATES__DIR=./my-templates cargo run --bin inspection-report-server
+```
+
+本地导出 PDF 还需要另开一个终端运行 PDF 渲染服务，并在启动报告服务时加上 `APP_PDF__URL=http://127.0.0.1:8081`：
+
+```bash
+APP_SERVER__PORT=8081 cargo run --bin report-pdf
 ```
 
 本地启动后，将 `REPORT` 指向本地地址即可免鉴权调试：

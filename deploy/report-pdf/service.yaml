@@ -1,0 +1,16 @@
+# Reached only in the cluster by the template services, so it stays a
+# ClusterIP Service. Its name is the template services' default pdf.url:
+# http://report-pdf.kubesphere-nexus-system.svc:8080.
+apiVersion: v1
+kind: Service
+metadata:
+  name: report-pdf
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: report-pdf
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP

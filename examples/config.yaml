@@ -22,5 +22,9 @@ render:
   max_blocks: 2000
   max_rows: 5000
   max_logo_bytes: 524288
-fonts:
-  dirs: [/usr/share/fonts]
+pdf:
+  # The PDF renderer exports go to, an http:// URL; Nexus deploys it.
+  # Locally, run `cargo run --bin report-pdf` with APP_SERVER__PORT=8081.
+  url: http://report-pdf.kubesphere-nexus-system.svc:8080
+  # Time an export waits for its PDF; longer fails with 503.
+  timeout_seconds: 60
