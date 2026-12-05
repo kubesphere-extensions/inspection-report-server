@@ -86,7 +86,7 @@ Nexus Console ──① 读取记录、巡检任务、type=json 原始结果─�
 
 ### 格式
 
-YAML 描述结构，表达式使用 [MiniJinja](https://github.com/mitsuhiko/minijinja)。文本字段（标题、列名、单元格等）按 MiniJinja 模板渲染；表达式字段（`when`、`forEach`、`rows`、`alert`、`vars`、写成字符串的 `level`）是一个表达式，带不带 `{{ }}` 均可，保留结果的类型。字段的完整定义见 `schemas/report-template.schema.json`，写法见[报告模板编写指南](./templates.md)，示例见 `examples/template-configmap.yaml`。
+YAML 描述结构，表达式使用 [MiniJinja](https://github.com/mitsuhiko/minijinja)。文本字段（标题、列名、单元格等）按 MiniJinja 模板渲染；表达式字段（`when`、`forEach`、`rows`、`alert`、`vars`、写成字符串的 `level`）是一个表达式，带不带 `{{ }}` 均可，保留结果的类型。字段的完整定义见 `schemas/report-template.schema.json`，写法见[报告模板编写指南](./templates.md)，示例见 `examples/report-template.yaml`。
 
 为了让 `customized` 不依赖专用代码，模板语言在积木之外提供了三项通用能力：
 
@@ -198,11 +198,11 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 | `POST /reports/export`                | 同上，另加 `name`                                         | `application/pdf`                                      | 第一期 |
 | `POST /contexts`                      | `{ task, plan?, results, scope?, lang?, tz? }`            | 数据上下文，供模板作者对照字段                         | 第一期 |
 | `POST /previews`                      | 同 `/contexts`，另加 `source`（模板 YAML）                | 用未保存的模板试算，返回 `ReportDocument`              | 第一期 |
-| `GET /templates`                      | -                                                         | 模板列表：名称、显示名、内置或自定义、默认、状态与错误 | 第一期 |
+| `GET /templates`                      | -                                                         | 模板列表：名称、显示名、内置或平台、默认、状态与错误、`createdBy`、`updatedBy`；另有默认模板指针 `defaultTemplate` | 第一期 |
 | `GET /templates/{name}`               | -                                                         | 模板内容                                               | 第一期 |
 | `POST /templates`                     | `{ name, source }`                                        | 校验后新建平台模板，201；未生效时 202                  | 第二期 |
 | `PUT /templates/{name}`               | `{ source, version? }`                                    | 校验后更新，`version` 过期时 409；未生效时 202         | 第二期 |
-| `DELETE /templates/{name}`            | -                                                         | 删除自定义模板，204；未生效时 202                      | 第二期 |
+| `DELETE /templates/{name}`            | -                                                         | 删除平台模板，204；未生效时 202                        | 第二期 |
 | `PUT /default-template`               | `{ name }`                                                | 设置平台默认模板，204；未生效时 202                    | 第二期 |
 
 - `task`、`results` 必填（没有集群结果时显式传 `[]`），`plan` 可省略。三者是控制台从 Nexus 巡检 API 读到的原样数据：`GET tasks/{name}` 的记录、`GET plans/{plan}` 的巡检任务、`GET tasks/{name}/report?type=json` 的 `items`。不认识的字段忽略；`results[].result` 只接受对象或 `null`，类型不符（如多序列化一次成为字符串）时返回 422。
@@ -212,8 +212,8 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 - 导出以 `name` 作为 PDF 的文件名与报告标题，与控制台原导出一致；模板的 `title` 只是默认名称。`task.status.phase` 不是 `Succeeded` 或 `Failed` 时返回 409；没有任何集群有可用结果时同样返回 409。集群是否可用与报告的 `failedClusters` 口径一致：带非空 `error` 或没有 `result` 的集群不可用（包括平台巡检的 global 集群失败）。部分集群失败时照常导出，由控制台据 `failedClusters` 先行确认。
 - 导出的 PDF 含出错积木时，响应带 `x-report-has-errors: true`。
 - 失败时返回带 `message` 的 JSON，包括无法解析的请求体；模板不合法时另带 `issues`（位置与原因）。
-- 模板写接口：报告服务以自身服务账号写 `ReportTemplate`，谁能调用由 Nexus 入口鉴权决定；`X-Remote-User` 只记入注解，不用于授权。因此报告服务只能由 Nexus 访问：部署清单带 NetworkPolicy，只放行 `kubesphere-nexus-system` 中 `app: ks-nexus-apiserver` 的 Pod，防止其他工作负载绕过 Nexus 借用服务账号或冒充用户。新建时写入创建者与修改者；更新只替换 `spec.source` 并写入修改者（没有该请求头时清除修改者，而不是保留上一位的），始终以读取时的资源版本作前置条件提交，防止覆盖并发的修改；请求带 `version` 且与读取的版本不同（包括空字符串）时直接返回 409。删除以读取时的资源版本和 UID 作前置条件。正在删除（带 `deletionTimestamp`，如有 finalizer）的对象视为不存在，watch 与重新列举也不再加载它。内存中的模板表只由 watch 按 Kubernetes 的变更顺序更新，写接口不直接修改它：写入成功后等待 watch 送达本次写入再返回：新建、更新按资源版本（模板表当前即为该版本也算送达，无变更的保存不产生事件），删除按被删除时的资源版本（删除以它为前置条件）。因此响应之后的请求看到的是本次写入或更晚的变更，迟到的响应也不会把模板表退回旧版本、删掉重建的模板或恢复已删除的模板。watch 与重新列举按 UID 区分同名的新旧对象：同名重建视为旧对象已删除，新对象不沿用旧对象最后可用的版本。watch 超过 5 秒仍未送达时返回 202，表示写入已保存但尚未生效。`PUT`、`DELETE` 的模板名不合法时返回 404。内置模板名不可新建、更新或删除（409）；以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
-- 默认模板接口：指定的模板须在模板表中且能渲染（无法加载的模板设为默认也会被跳过，没有意义），否则返回 404；指定 `generic` 时指向内置模板。以 server-side apply（field manager `inspection-report-server`）创建或改写指针 `ReportTemplateDefault/platform` 的 `spec.template` 与设置者注解，一次请求完成，不改动任何模板，也不需要串行。随后等待 watch 送达指针的新版本，送达返回 204，超时返回 202。`GET /templates` 的 `defaultTemplate` 返回指针（`scope`、`name`、`updatedBy`），条目的 `default` 标出实际生效的模板。
+- 模板写接口：报告服务以自身服务账号写 `ReportTemplate`，谁能调用由 Nexus 入口鉴权决定；`X-Remote-User` 只记入注解，不用于授权。因此报告服务只能由 Nexus 访问：部署清单带 NetworkPolicy，只放行 `kubesphere-nexus-system` 中 `app: ks-nexus-apiserver` 的 Pod，防止其他工作负载绕过 Nexus 借用服务账号或冒充用户。新建时写入创建者与修改者；更新以 merge patch 只替换 `spec.source` 并写入修改者（没有该请求头时清除修改者，而不是保留上一位的），不触及 `spec` 中的其他字段，新版本加入的可选字段不会被旧版本的更新抹掉；patch 带读取时的资源版本作前置条件，防止覆盖并发的修改；请求带 `version` 且与读取的版本不同（包括空字符串）时直接返回 409。删除以读取时的资源版本和 UID 作前置条件。正在删除（带 `deletionTimestamp`，如有 finalizer）的对象视为不存在，watch 与重新列举也不再加载它。内存中的模板表只由 watch 按 Kubernetes 的变更顺序更新，写接口不直接修改它：写入成功后等待 watch 送达本次写入再返回：新建、更新按资源版本（模板表当前即为该版本也算送达，无变更的保存不产生事件），删除按被删除时的资源版本（删除以它为前置条件）。因此响应之后的请求看到的是本次写入或更晚的变更，迟到的响应也不会把模板表退回旧版本、删掉重建的模板或恢复已删除的模板。watch 与重新列举按 UID 区分同名的新旧对象：同名重建视为旧对象已删除，新对象不沿用旧对象最后可用的版本。watch 超过 5 秒仍未送达时返回 202，表示写入已保存但尚未生效。`PUT`、`DELETE` 的模板名不合法时返回 404。内置模板名不可新建、更新或删除（409）；以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
+- 默认模板接口：指定的模板须在模板表中且能渲染（无法加载的模板设为默认也会被跳过，没有意义），否则返回 404；指定 `generic` 时指向内置模板。以 server-side apply（field manager `inspection-report-server`）创建或改写指针 `ReportTemplateDefault/platform` 的 `spec.template` 与设置者注解，一次请求完成，不改动任何模板，也不需要串行。没有 `X-Remote-User` 时不带设置者注解，只清除本服务先前写入的设置者；其他 field manager（如 kubectl）写入的设置者保留。经 Nexus 的请求都带该请求头，此时会强制覆盖设置者。随后等待 watch 送达指针的新版本，送达返回 204，超时返回 202。`GET /templates` 的 `defaultTemplate` 返回指针（`scope`、`name`、`updatedBy`），条目的 `default` 标出实际生效的模板。
 
 ## 模板选择
 

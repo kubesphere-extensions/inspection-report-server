@@ -730,7 +730,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tells_config_maps_of_one_name_apart() {
+    async fn tells_objects_of_one_name_apart() {
         let registry = registry();
         let wait = Duration::from_millis(50);
         registry.apply(object("mine", "1", "u1"));

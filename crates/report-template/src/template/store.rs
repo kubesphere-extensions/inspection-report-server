@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use futures::future::BoxFuture;
 use kube::{
     Api, Client, Resource,
-    api::{DeleteParams, ObjectMeta, Patch, PatchParams, PostParams, Preconditions},
+    api::{DeleteParams, Patch, PatchParams, PostParams, Preconditions},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     crd::{
@@ -98,14 +98,36 @@ impl CrdStore {
     }
 }
 
-/// Records `actor` as the one who last changed `meta`; without one, drops
-/// the record rather than keep someone else's.
-fn record_update(meta: &mut ObjectMeta, actor: Option<String>) {
-    let annotations = meta.annotations.get_or_insert_default();
-    match actor {
-        Some(actor) => annotations.insert(UPDATED_BY.to_owned(), actor),
-        None => annotations.remove(UPDATED_BY),
-    };
+/// The merge patch that replaces a template's source and records `actor`
+/// as the one who last changed it; without one, a null drops the record
+/// rather than keep someone else's. It touches nothing else, so fields a
+/// later version adds to the spec survive. The resource version makes the
+/// patch fail if the object changed since it was read.
+fn update_patch(resource_version: Option<&str>, source: &str, actor: Option<&str>) -> Value {
+    json!({
+        "metadata": {
+            "resourceVersion": resource_version,
+            "annotations": { UPDATED_BY: actor },
+        },
+        "spec": { "source": source },
+    })
+}
+
+/// The apply configuration of the platform default pointer. The server
+/// owns the target and its record of who set it; without `actor` the record
+/// is left out, which drops the one the server made before. A record
+/// another field manager wrote stays.
+fn default_apply(target: &TemplateTarget, actor: Option<&str>) -> Value {
+    let mut metadata = json!({ "name": PLATFORM_DEFAULT });
+    if let Some(actor) = actor {
+        metadata["annotations"] = json!({ UPDATED_BY: actor });
+    }
+    json!({
+        "apiVersion": ReportTemplateDefault::api_version(&()),
+        "kind": ReportTemplateDefault::kind(&()),
+        "metadata": metadata,
+        "spec": { "template": target },
+    })
 }
 
 fn stored(name: &str, object: &ReportTemplate) -> Result<CustomSource> {
@@ -163,25 +185,25 @@ impl TemplateStore for CrdStore {
         actor: Option<String>,
     ) -> BoxFuture<'_, Result<CustomSource>> {
         Box::pin(async move {
-            let mut object = self.get(&name).await?;
-            // Replace exactly what was read: an empty resource version would
-            // make the replace unconditional, so compare here and keep the
-            // one read.
-            if version
-                .is_some_and(|version| object.meta().resource_version.as_ref() != Some(&version))
-            {
+            let object = self.get(&name).await?;
+            // Patch exactly what was read: an empty resource version would
+            // make the patch unconditional, so compare here and send the one
+            // read.
+            let read = object.meta().resource_version.as_deref();
+            if version.is_some_and(|version| read != Some(version.as_str())) {
                 return Err(Error::TemplateConflict { name });
             }
-            object.spec.source = source;
-            record_update(&mut object.metadata, actor);
-            // The resource version makes the replace fail if the object
-            // changed since it was read.
-            let replaced = self
+            let patch = update_patch(read, &source, actor.as_deref());
+            let patched = self
                 .templates
-                .replace(&platform_object(&name), &PostParams::default(), &object)
+                .patch(
+                    &platform_object(&name),
+                    &PatchParams::default(),
+                    &Patch::Merge(&patch),
+                )
                 .await
                 .map_err(|error| kube_error(&name, error))?;
-            stored(&name, &replaced)
+            stored(&name, &patched)
         })
     }
 
@@ -210,17 +232,8 @@ impl TemplateStore for CrdStore {
         actor: Option<String>,
     ) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            // Apply creates or changes the pointer in one request. The
-            // server owns the target and the record of who set it: leaving
-            // the record out drops the one it made before.
-            let annotations: BTreeMap<&str, String> =
-                actor.map(|actor| (UPDATED_BY, actor)).into_iter().collect();
-            let patch = json!({
-                "apiVersion": "inspection-report.nexus.kubesphere.io/v1alpha1",
-                "kind": "ReportTemplateDefault",
-                "metadata": { "name": PLATFORM_DEFAULT, "annotations": annotations },
-                "spec": { "template": target },
-            });
+            // Apply creates or changes the pointer in one request.
+            let patch = default_apply(&target, actor.as_deref());
             let params = PatchParams::apply(FIELD_MANAGER).force();
             let applied = self
                 .defaults
@@ -265,11 +278,47 @@ mod tests {
     }
 
     #[test]
-    fn records_who_changed_a_template() {
-        let mut meta = ObjectMeta::default();
-        record_update(&mut meta, Some("alice".into()));
-        assert_eq!(meta.annotations.as_ref().unwrap()[UPDATED_BY], "alice");
-        record_update(&mut meta, None);
-        assert!(!meta.annotations.unwrap().contains_key(UPDATED_BY));
+    fn updates_only_the_source_and_who_changed_it() {
+        assert_eq!(
+            update_patch(Some("7"), "title: x", Some("alice")),
+            json!({
+                "metadata": {
+                    "resourceVersion": "7",
+                    "annotations": { UPDATED_BY: "alice" },
+                },
+                "spec": { "source": "title: x" },
+            })
+        );
+        // A null removes the record in a merge patch.
+        let patch = update_patch(Some("7"), "title: x", None);
+        assert_eq!(
+            patch["metadata"]["annotations"],
+            json!({ UPDATED_BY: null })
+        );
+    }
+
+    #[test]
+    fn applies_the_default_with_or_without_who_set_it() {
+        let target = TemplateTarget {
+            scope: "platform".into(),
+            name: "mine".into(),
+        };
+        assert_eq!(
+            default_apply(&target, Some("alice")),
+            json!({
+                "apiVersion": "inspection-report.nexus.kubesphere.io/v1alpha1",
+                "kind": "ReportTemplateDefault",
+                "metadata": {
+                    "name": "platform",
+                    "annotations": { UPDATED_BY: "alice" },
+                },
+                "spec": { "template": { "scope": "platform", "name": "mine" } },
+            })
+        );
+        // Left out, not an empty map the server would come to own.
+        assert_eq!(
+            default_apply(&target, None)["metadata"],
+            json!({ "name": "platform" })
+        );
     }
 }

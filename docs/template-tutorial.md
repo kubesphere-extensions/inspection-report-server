@@ -750,7 +750,7 @@ jq '. + {template: "node-load", name: "巡检报告-2026-12-03"}' record.json |
 ```bash
 REPORT="$NEXUS/kapis/inspection-report.nexus.kubesphere.io/v1alpha1"
 
-# 1. 查看所有模板及状态（ready / stale / failed）与默认模板冲突
+# 1. 查看所有模板及状态（ready / stale / failed）；defaultTemplate 为默认模板指针，条目的 default 标出实际生效的模板
 curl -sH "$AUTH" "$REPORT/templates" | jq .
 
 # 2. 新建模板（name 须为 1–63 位小写字母、数字或 '-'，首尾为字母或数字），成功返回 201

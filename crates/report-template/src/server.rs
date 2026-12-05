@@ -106,12 +106,16 @@ impl<S: Send + Sync> FromRequestParts<S> for RemoteUser {
             parts
                 .headers
                 .get("x-remote-user")
-                .and_then(|value| value.to_str().ok())
-                .map(str::trim)
-                .filter(|user| !user.is_empty())
-                .map(str::to_owned),
+                .and_then(|value| remote_user(value.as_bytes())),
         ))
     }
+}
+
+/// A user name as sent: UTF-8, since names need not be ASCII, without
+/// surrounding whitespace, and with no control characters.
+fn remote_user(value: &[u8]) -> Option<String> {
+    let user = std::str::from_utf8(value).ok()?.trim();
+    (!user.is_empty() && !user.chars().any(char::is_control)).then(|| user.to_owned())
 }
 
 async fn ready(State(state): State<Shared>) -> impl IntoResponse {
@@ -637,6 +641,15 @@ async fn set_default_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_remote_users() {
+        assert_eq!(remote_user(b" alice ").as_deref(), Some("alice"));
+        assert_eq!(remote_user("张三".as_bytes()).as_deref(), Some("张三"));
+        for value in [&b""[..], b"  ", b"a\x7fb", b"\xff"] {
+            assert_eq!(remote_user(value), None, "{value:?}");
+        }
+    }
 
     #[test]
     fn names_attachments() {
