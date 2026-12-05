@@ -54,7 +54,7 @@ curl -sH "$AUTH" -X DELETE "$REPORT/default-template"
 
 ### 租户模板
 
-集群巡检的报告服务打开了租户路由：同一组接口挂在 `$REPORT/tenants/<租户>/services/cluster-inspection` 下（`$REPORT` 为集群巡检的 `/kapis/cluster-inspection-report.nexus.kubesphere.io/v1alpha1`），由 Nexus 按成员在该租户的角色鉴权。租户管理员与租户成员默认拥有这些权限（RoleTemplate `cluster-inspection-report`），平台模板对他们只读；平台管理员可以访问平台路由与所有租户路由。
+集群巡检的报告服务打开了租户路由：同一组接口挂在 `$REPORT/tenants/<租户>/services/cluster-inspection` 下（`$REPORT` 为集群巡检的 `/kapis/cluster-inspection-report.nexus.kubesphere.io/v1alpha1`），由 Nexus 按成员在该租户的角色鉴权。租户管理员默认拥有这些权限（RoleTemplate `cluster-inspection-report`），其他成员由租户管理员授予；平台模板对租户只读；平台管理员可以访问平台路由与所有租户路由。
 
 - 租户模板存为 `ReportTemplate/tenant.<租户>.<模板名>`，只对本租户可见，随租户删除；模板名只在本租户内唯一，可以与平台模板同名。每个租户最多 50 个（`tenant_templates.max_per_tenant`），超出时新建返回 409。
 - 租户路由的 `GET /templates` 列出内置、平台与本租户模板，条目的 `scope` 区分三者；`GET`、`PUT`、`DELETE /templates/{name}` 与 `POST /templates` 只作用于本租户模板。平台模板对租户只读，以 `GET /platform-templates/{name}` 读取后可复制为租户模板。

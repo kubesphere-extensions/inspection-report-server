@@ -8,11 +8,11 @@
 # The platform routes, without /tenants/..., have no role here: only roles
 # that grant everything, such as platform administrators', reach them.
 #
-# Every tenant member has all of it: tenant members use cluster inspection
-# only, and on its tenant routes they may do everything but write platform
-# templates, which they only read. aggregate-to-admin joins it to the tenant
-# administrator role; Nexus's built-in project-admin and regular roles list
-# their templates by name instead, and name this one there.
+# One template holds every permission of the tenant routes; tenants read
+# platform templates but never write them. aggregate-to-admin joins it to
+# the tenant administrator role. Nexus's built-in project-admin and regular
+# roles list their templates by name instead of by label, so other members
+# get it through roles an administrator builds from it.
 apiVersion: iam.nexus.kubesphere.io/v1alpha1
 kind: Category
 metadata:

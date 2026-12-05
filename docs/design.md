@@ -235,7 +235,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 ### Nexus 后端
 
-- 以 `APIService` 转发报告服务，鉴权决定谁能调用报告、预览与模板接口。平台路由没有入口角色，只对拥有全部权限的角色（如 `global-admin`）开放。租户路由按租户角色鉴权，清单见 `deploy/roletemplates.yaml`：租户级 RoleTemplate `cluster-inspection-report` 包含租户路由的全部权限，带 `aggregate-to-admin` 并入租户 `admin`。Nexus 需在内置角色 `project-admin` 与 `tenant-regular` 的 `templateNames` 中列出 `cluster-inspection-report`，使租户的所有成员默认拥有这些权限。
+- 以 `APIService` 转发报告服务，鉴权决定谁能调用报告、预览与模板接口。平台路由没有入口角色，只对拥有全部权限的角色（如 `global-admin`）开放。租户路由按租户角色鉴权，清单见 `deploy/roletemplates.yaml`：租户级 RoleTemplate `cluster-inspection-report` 包含租户路由的全部权限，带 `aggregate-to-admin` 并入租户 `admin`。其他成员由租户管理员以它组成角色后授予，不需要改动 Nexus。
 - 提供每个集群原始 `InspectResult` 的透传，暂定 `GET tasks/{name}/report?type=json` 返回 `{ items: [{ cluster, provider?, result?, error? }] }`。KubeEye 只有单条读取支持 `type=json`，后端按记录的集群逐个读取。
 - 若控制台以巡检任务注解记录所选模板，巡检任务的创建与编辑接口需保存并返回该注解。
 
@@ -292,7 +292,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 ## 待确认
 
 - `type=json` 透传接口的最终路径与形状。
-- 权限暂定：平台管理员可以访问平台巡检与集群巡检；租户管理员与租户成员只能使用集群巡检，默认拥有其中全部权限，平台模板只读。
+- 权限暂定：平台管理员可以访问平台巡检与集群巡检；租户只能使用集群巡检，平台模板只读。租户管理员默认拥有全部权限，其他成员由租户管理员授予。
 
 ## 拆分与租户模板
 
@@ -318,7 +318,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 - 租户路由：同一组接口挂在 `/kapis/{group}/v1alpha1/tenants/{tenant}/services/cluster-inspection/` 下。Nexus 只对带 `services/{service}` 段的路径按租户范围鉴权。`GET templates` 返回三层合并的列表并标出范围；`templates/{name}` 的增删改只作用于本租户模板。
 - 请求体与 `PUT default-template` 以 `{scope: builtin|platform|tenant, name}` 指定模板；请求体没有版本字段，直接替换，不兼容旧格式。`ReportDocument.template` 增加 `scope`，属于新增字段，文档版本不变；PDF 渲染服务把缺少 `scope` 的文档读作 `platform`。
 - 租户路由校验记录所属任务的 `inspection.nexus.kubesphere.io/tenant` 标签等于路径中的租户。租户预览只能使用本租户的集群巡检记录。
-- 租户权限暂不细分：一个 RoleTemplate `cluster-inspection-report`（`service-ref: cluster-inspection`、`scope: tenant`）包含读模板、生成与导出报告、增删改租户模板、设置与取消租户默认、预览与数据上下文，租户的所有成员默认拥有。它以 `aggregate-to-admin` 并入 `admin`；Nexus 内置的 `project-admin`、`regular` 按名称（`templateNames`）列出模板，不按标签聚合，由 Nexus 在这两个内置角色中列出它。Nexus 在 RoleTemplate 变化时重算所有 TenantRole，内置角色变化时同步到各租户，因此集群巡检安装后即生效；未安装时只记一条模板不存在的警告事件。
+- 租户权限暂不细分：一个 RoleTemplate `cluster-inspection-report`（`service-ref: cluster-inspection`、`scope: tenant`）包含读模板、生成与导出报告、增删改租户模板、设置与取消租户默认、预览与数据上下文，以 `aggregate-to-admin` 并入 `admin`，租户管理员默认拥有。Nexus 内置的 `project-admin`、`regular` 按名称（`templateNames`）列出模板，不按标签聚合，外部服务无法加入；为不改动 Nexus，其他成员由租户管理员以该 RoleTemplate 组成角色后授予，与 host-management 的做法一致。
 - 平台路由与租户路由都有 `DELETE default-template`，取消本路由的指针，落到下一级默认模板。
 
 ### 交付
