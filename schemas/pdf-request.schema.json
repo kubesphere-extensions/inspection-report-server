@@ -397,7 +397,7 @@
       "$ref": "#/$defs/ReportDocument"
     },
     "name": {
-      "description": "Title of the report and name of the PDF; see [`check_name`].",
+      "description": "Title of the report and name of the PDF: 1 to 200 characters once\nsurrounding whitespace is trimmed.",
       "type": "string"
     }
   },

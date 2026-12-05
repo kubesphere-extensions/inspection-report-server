@@ -9,7 +9,8 @@ use crate::document::ReportDocument;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PdfRequest {
-    /// Title of the report and name of the PDF; see [`check_name`].
+    /// Title of the report and name of the PDF: 1 to 200 characters once
+    /// surrounding whitespace is trimmed.
     pub name: String,
     pub document: ReportDocument,
 }
@@ -17,7 +18,8 @@ pub struct PdfRequest {
 /// Body of a failed `POST /pdf`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PdfError {
-    /// One of [`error_codes`], so callers can tell failures apart.
+    /// Why it failed, so callers can tell failures apart: `invalidRequest`,
+    /// `unsupportedVersion`, `invalidDocument`, `renderFailed` or `internal`.
     pub code: String,
     pub message: String,
 }

@@ -687,7 +687,7 @@ cp examples/config.yaml config.yaml
 APP_TEMPLATES__DIR=./my-templates cargo run --bin inspection-report-server
 ```
 
-本地导出 PDF 还需要另开一个终端运行 PDF 渲染服务，并在启动报告服务时加上 `APP_PDF__URL=http://127.0.0.1:8081`：
+本地导出 PDF 还需要另开一个终端运行 PDF 渲染服务，并在启动报告模板服务时加上 `APP_PDF__URL=http://127.0.0.1:8081`：
 
 ```bash
 APP_SERVER__PORT=8081 cargo run --bin report-pdf

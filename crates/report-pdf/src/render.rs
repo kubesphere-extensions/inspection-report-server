@@ -331,10 +331,12 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
     let (lang, region) = typst_language(&document.language);
     let pdf = &document.pdf;
     let accent = pdf.primary_color.as_deref().unwrap_or("#242e42");
+    // Typst parses paper names in any case but reads only lowercase ones
+    // in source, and documents may come from any caller.
     let paper = if pdf.paper.is_empty() {
-        "a4"
+        "a4".to_owned()
     } else {
-        pdf.paper.as_str()
+        pdf.paper.to_lowercase()
     };
     let optional = |value: &Option<String>| {
         value
@@ -348,7 +350,7 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
         format!("#set document(title: {})", typst_string(name)),
         format!(
             "#set page(paper: {}, margin: (x: 1.3em, y: 2.5em), header: {{ let h = {}; if h != none {{ align(right, text(size: 8pt, fill: gray, h)) }} }}, footer: context {{ let f = {}; set text(size: 8pt, fill: gray); grid(columns: (1fr, auto), if f != none {{ f }}, counter(page).display()) }})",
-            typst_string(paper),
+            typst_string(&paper),
             optional(&pdf.header),
             optional(&pdf.footer),
         ),
@@ -425,12 +427,12 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use report_document::{PdfOptions, REPORT_DOCUMENT_VERSION, TemplateRef};
 
     use super::*;
 
-    pub fn sample_document() -> ReportDocument {
+    fn sample_document() -> ReportDocument {
         ReportDocument {
             schema_version: REPORT_DOCUMENT_VERSION,
             language: "zh".into(),
@@ -536,6 +538,25 @@ pub mod tests {
         let renderer = PdfRenderer::new(&[], 1 << 20);
         let pdf = renderer.render(&sample_document(), "report").unwrap();
         assert!(pdf.starts_with(b"%PDF"));
+    }
+
+    #[test]
+    fn writes_paper_names_in_lowercase() {
+        // Typst reads only lowercase paper names in source; any case passes
+        // the paper check.
+        let renderer = PdfRenderer::new(&[], 1 << 20);
+        for paper in ["A4", "US-Letter", "FR-Carré"] {
+            let mut document = sample_document();
+            document.pdf.paper = paper.into();
+            let source = typst_source(&document, "report", None);
+            let lowercase = paper.to_lowercase();
+            assert!(
+                source.contains(&format!("paper: \"{lowercase}\"")),
+                "{paper}"
+            );
+            let pdf = renderer.render(&document, "report").unwrap();
+            assert!(pdf.starts_with(b"%PDF"), "{paper}");
+        }
     }
 
     /// An SVG logo of 10 by 10 units holding `body`.

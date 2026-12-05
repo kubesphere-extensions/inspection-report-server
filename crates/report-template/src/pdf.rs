@@ -40,8 +40,8 @@ impl PdfClient {
 
     /// Renders a document. A renderer that cannot be reached, times out or
     /// does not accept the document's version is unavailable (503), as the
-    /// export cannot succeed until it is fixed; anything else it refuses
-    /// fails the export as rendering did in process.
+    /// export cannot succeed until it is fixed; any other failure it
+    /// reports fails the export (500) as rendering did in process.
     pub async fn render(&self, request: &PdfRequest) -> Result<Vec<u8>> {
         let body = serde_json::to_vec(request)
             .map_err(|error| Error::internal(format!("cannot encode the document: {error}")))?;
@@ -80,12 +80,15 @@ impl PdfClient {
             return Err(unavailable(format!("answered {status}")));
         };
         Err(match error.code.as_str() {
-            error_codes::UNSUPPORTED_VERSION => unavailable(error.message),
-            _ if status.is_server_error() && error.code == error_codes::INTERNAL => {
-                unavailable(error.message)
+            error_codes::UNSUPPORTED_VERSION => {
+                unavailable(format!("does not accept the document: {}", error.message))
             }
-            _ => Error::Pdf {
+            // Its message already says the PDF could not be rendered.
+            error_codes::RENDER_FAILED => Error::Pdf {
                 message: error.message,
+            },
+            _ => Error::Pdf {
+                message: format!("the PDF renderer refused the document: {}", error.message),
             },
         })
     }

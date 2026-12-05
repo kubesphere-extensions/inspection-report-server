@@ -711,7 +711,12 @@ async fn exports_fail_as_unavailable_when_the_pdf_renderer_is() {
     .await;
     let (status, body) = export_with(PdfClient::new(&url, Duration::from_secs(5)).unwrap()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(body["message"].as_str().unwrap().contains("version 2"));
+    let message = body["message"].as_str().unwrap();
+    assert!(message.starts_with(&format!("the PDF renderer at {url}/pdf ")));
+    assert!(
+        message
+            .ends_with(" does not accept the document: report document version 2 is not supported")
+    );
 
     // Not the renderer answering, such as a proxy.
     let url = fake_pdf_renderer(StatusCode::BAD_GATEWAY, "upstream down").await;
@@ -728,7 +733,36 @@ async fn exports_fail_as_before_when_the_pdf_renderer_refuses_the_document() {
     .await;
     let (status, body) = export_with(PdfClient::new(&url, Duration::from_secs(5)).unwrap()).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(body["message"].as_str().unwrap().contains("logo"));
+    assert_eq!(
+        body["message"],
+        "the PDF renderer refused the document: the logo is not a readable png image"
+    );
+
+    // Its own failures, a panic in a compile included, are not
+    // unavailability, and its message is passed on as it stands.
+    for (code, message, expected) in [
+        (
+            "renderFailed",
+            "cannot render the PDF: boom",
+            "cannot render the PDF: boom",
+        ),
+        (
+            "internal",
+            "rendering the PDF failed: task panicked",
+            "the PDF renderer refused the document: rendering the PDF failed: task panicked",
+        ),
+    ] {
+        let body: &'static str = Box::leak(
+            json!({ "code": code, "message": message })
+                .to_string()
+                .into_boxed_str(),
+        );
+        let url = fake_pdf_renderer(StatusCode::INTERNAL_SERVER_ERROR, body).await;
+        let (status, body) =
+            export_with(PdfClient::new(&url, Duration::from_secs(5)).unwrap()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{code}");
+        assert_eq!(body["message"], expected, "{code}");
+    }
 }
 
 #[test]

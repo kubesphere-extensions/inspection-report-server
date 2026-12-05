@@ -3,7 +3,7 @@
   "description": "Body of a failed `POST /pdf`.",
   "properties": {
     "code": {
-      "description": "One of [`error_codes`], so callers can tell failures apart.",
+      "description": "Why it failed, so callers can tell failures apart: `invalidRequest`,\n`unsupportedVersion`, `invalidDocument`, `renderFailed` or `internal`.",
       "type": "string"
     },
     "message": {

@@ -58,7 +58,9 @@ pub enum Error {
     #[snafu(display("rendering the report took too long"))]
     RenderTimeout,
 
-    #[snafu(display("cannot render the PDF: {message}"))]
+    /// The PDF renderer failed or refused the document; the message says
+    /// which.
+    #[snafu(display("{message}"))]
     Pdf { message: String },
 
     /// The PDF renderer cannot be reached or does not accept the document.

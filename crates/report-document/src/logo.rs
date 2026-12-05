@@ -15,27 +15,44 @@ use base64::Engine as _;
 /// that. Logo checks size the SVG filters they bound by it.
 pub const LOGO_HEIGHT: f32 = 36.0;
 
-/// Decodes a logo and checks that it exports within its budget, as
-/// [`decode_logo`] and then the image checks, returning its file extension
-/// and bytes.
+/// Decodes a logo and checks that it exports within its budget, returning
+/// its file extension and bytes.
 pub fn check_logo(uri: &str, max_bytes: usize) -> Result<(&'static str, Vec<u8>), String> {
-    let (extension, bytes) = decode_logo(uri, max_bytes)?;
-    check_image(extension, &bytes)?;
-    Ok((extension, bytes))
+    let (format, bytes) = decode_logo(uri, max_bytes)?;
+    check_image(format, &bytes)?;
+    Ok((format.extension(), bytes))
+}
+
+/// The image formats a logo may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogoFormat {
+    Png,
+    Jpeg,
+    Svg,
+}
+
+impl LogoFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            LogoFormat::Png => "png",
+            LogoFormat::Jpeg => "jpg",
+            LogoFormat::Svg => "svg",
+        }
+    }
 }
 
 /// Decodes a `data:` URI logo, checking its type and size.
-pub fn decode_logo(uri: &str, max_bytes: usize) -> Result<(&'static str, Vec<u8>), String> {
+fn decode_logo(uri: &str, max_bytes: usize) -> Result<(LogoFormat, Vec<u8>), String> {
     let rest = uri
         .strip_prefix("data:")
         .ok_or_else(|| "the logo must be a data: URI".to_owned())?;
     let (meta, data) = rest
         .split_once(',')
         .ok_or_else(|| "the logo data URI has no data".to_owned())?;
-    let extension = match meta {
-        "image/png;base64" => "png",
-        "image/jpeg;base64" => "jpg",
-        "image/svg+xml;base64" => "svg",
+    let format = match meta {
+        "image/png;base64" => LogoFormat::Png,
+        "image/jpeg;base64" => LogoFormat::Jpeg,
+        "image/svg+xml;base64" => LogoFormat::Svg,
         _ => return Err("the logo must be a base64 PNG, JPEG or SVG".to_owned()),
     };
     let bytes = base64::engine::general_purpose::STANDARD
@@ -47,7 +64,7 @@ pub fn decode_logo(uri: &str, max_bytes: usize) -> Result<(&'static str, Vec<u8>
             bytes.len()
         ));
     }
-    Ok((extension, bytes))
+    Ok((format, bytes))
 }
 
 /// Largest width and height of a logo, in pixels.
@@ -65,7 +82,7 @@ const FILTER_RASTER_SCALE: f32 = 4.0;
 const FILTER_RASTER_SIDE: f32 = 5000.0;
 
 /// How much larger than its canvas resvg lets a layer grow, by area.
-pub const RESVG_LAYER_AREA: f64 = 25.0;
+const RESVG_LAYER_AREA: f64 = 25.0;
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
@@ -74,15 +91,16 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 /// rather than on every export. It decodes with bounded memory and keeps
 /// nothing: Typst's decoders memoize for the whole process, and previews
 /// would pile up their logos there.
-fn check_image(extension: &str, bytes: &[u8]) -> Result<(), String> {
-    let format = match extension {
-        "svg" => return parse_svg(bytes).map(drop),
-        "png" => image::ImageFormat::Png,
-        _ => image::ImageFormat::Jpeg,
+fn check_image(format: LogoFormat, bytes: &[u8]) -> Result<(), String> {
+    let raster = match format {
+        LogoFormat::Svg => return parse_svg(bytes).map(drop),
+        LogoFormat::Png => image::ImageFormat::Png,
+        LogoFormat::Jpeg => image::ImageFormat::Jpeg,
     };
-    decode_raster(format, bytes)
-        .map(drop)
-        .map_err(|error| format!("the logo is not a readable {extension} image: {error}"))
+    decode_raster(raster, bytes).map(drop).map_err(|error| {
+        let extension = format.extension();
+        format!("the logo is not a readable {extension} image: {error}")
+    })
 }
 
 /// Decodes an image no larger than a logo may be, returning its pixels.

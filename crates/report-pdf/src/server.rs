@@ -54,7 +54,7 @@ async fn render_pdf(
     let name = check_name(&request.name)
         .map_err(|message| Error::InvalidDocument { message })?
         .to_owned();
-    let _permit = state
+    let permit = state
         .permits
         .clone()
         .acquire_owned()
@@ -63,11 +63,17 @@ async fn render_pdf(
             message: "the renderer is shutting down".into(),
         })?;
     let renderer = state.renderer.clone();
-    let pdf = tokio::task::spawn_blocking(move || renderer.render(&request.document, &name))
-        .await
-        .map_err(|error| Error::Internal {
-            message: format!("rendering the PDF failed: {error}"),
-        })??;
+    // The compile holds the permit until it ends: Typst cannot be stopped,
+    // so a caller that gives up must not free a slot for the next one while
+    // its compile still runs.
+    let pdf = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        renderer.render(&request.document, &name)
+    })
+    .await
+    .map_err(|error| Error::Internal {
+        message: format!("rendering the PDF failed: {error}"),
+    })??;
     let mut response = (StatusCode::OK, pdf).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,

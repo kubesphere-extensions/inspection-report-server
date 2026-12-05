@@ -8,7 +8,7 @@ use axum::{
 };
 use http::{Request, StatusCode, header};
 use report_document::{
-    PdfOptions, REPORT_DOCUMENT_VERSION, ReportBlock, ReportDocument, TemplateRef,
+    PdfOptions, REPORT_DOCUMENT_VERSION, ReportBlock, ReportDocument, ReportText, TemplateRef,
     request::{PdfError, PdfRequest, error_codes},
 };
 use report_pdf::{
@@ -164,4 +164,59 @@ async fn answers_the_probes() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{path}");
     }
+}
+
+#[tokio::test]
+async fn keeps_a_compile_counted_after_its_caller_gives_up() {
+    // A document large enough that its compile outlasts the checks below.
+    let mut large = document();
+    large.blocks = vec![ReportBlock::Table {
+        level: 1,
+        table: report_document::ReportTable {
+            title: None,
+            columns: vec!["名称".into(), "值".into()],
+            rows: (0..3000)
+                .map(|row| vec![ReportText::Plain(format!("row {row}")), "value".into()])
+                .collect(),
+            empty_text: "-".into(),
+        },
+        pdf_only: false,
+    }];
+    let permits = Arc::new(Semaphore::new(1));
+    let app = router(
+        AppState {
+            renderer: Arc::new(PdfRenderer::new(&[], 1 << 16)),
+            permits: permits.clone(),
+        },
+        16 << 20,
+    );
+    let body = request(large).to_string();
+    let call = tokio::spawn(async move {
+        app.oneshot(
+            Request::post("/pdf")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+    });
+    while permits.available_permits() > 0 {
+        tokio::task::yield_now().await;
+    }
+    // The caller gives up, as the template service does on its timeout.
+    call.abort();
+    let _ = call.await;
+    assert_eq!(
+        permits.available_permits(),
+        0,
+        "the compile still runs, so it still holds its permit"
+    );
+    // The permit comes back once the compile ends.
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        while permits.available_permits() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the compile ends and frees its permit");
 }
