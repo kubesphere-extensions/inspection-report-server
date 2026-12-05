@@ -1,112 +1,117 @@
-//! Where custom templates are written: labeled ConfigMaps in the namespace
-//! the registry watches. The server writes them with its own service
-//! account; Nexus decides who may call the write endpoints.
+//! Where templates are written: `ReportTemplate` objects in the namespace
+//! the registry watches, and the `ReportTemplateDefault` pointer to the
+//! platform default. The server writes them with its own service account;
+//! Nexus decides who may call the write endpoints and names the caller,
+//! whom the objects record.
 
 use std::collections::BTreeMap;
 
 use futures::future::BoxFuture;
-use k8s_openapi::api::core::v1::ConfigMap;
 use kube::{
-    Api, Client,
-    api::{DeleteParams, ListParams, ObjectMeta, Patch, PatchParams, PostParams, Preconditions},
+    Api, Client, Resource,
+    api::{DeleteParams, ObjectMeta, Patch, PatchParams, PostParams, Preconditions},
 };
 use serde_json::json;
 
-use super::registry::{CustomSource, DEFAULT_LABEL, TEMPLATE_KEY, TEMPLATE_LABEL};
+use super::{
+    crd::{
+        CREATED_BY, PLATFORM_DEFAULT, ReportTemplate, ReportTemplateDefault, ReportTemplateSpec,
+        TemplateTarget, UPDATED_BY, is_valid_name, platform_object,
+    },
+    registry::CustomSource,
+};
 use crate::error::{Error, Result};
 
-/// Writes custom templates. Each call returns once the write is stored,
-/// with what identifies it in the registry's watch.
+/// Writes templates. Each call returns once the write is stored, with what
+/// identifies it in the registry's watch. `actor` is the user Nexus names
+/// in `X-Remote-User`, if any.
 pub trait TemplateStore: Send + Sync {
-    /// Stores a new template; fails with [`Error::TemplateExists`] when the
-    /// name is taken, by a template or anything else.
-    fn create(&self, name: String, source: String) -> BoxFuture<'_, Result<CustomSource>>;
+    /// Stores a new platform template; fails with
+    /// [`Error::TemplateExists`] when the name is taken.
+    fn create(
+        &self,
+        name: String,
+        source: String,
+        actor: Option<String>,
+    ) -> BoxFuture<'_, Result<CustomSource>>;
 
-    /// Replaces the source of a template and keeps its labels. With
-    /// `version`, fails with [`Error::TemplateConflict`] unless the stored
-    /// template still has that version.
+    /// Replaces the source of a template. With `version`, fails with
+    /// [`Error::TemplateConflict`] unless the stored template still has
+    /// that version.
     fn update(
         &self,
         name: String,
         source: String,
         version: Option<String>,
+        actor: Option<String>,
     ) -> BoxFuture<'_, Result<CustomSource>>;
 
     /// Deletes a template and returns the version it deleted: the delete
     /// fails unless the template is still at that version.
     fn delete(&self, name: String) -> BoxFuture<'_, Result<String>>;
 
-    /// Makes `name` the only template with the default label; with none,
-    /// takes the label off every template, which leaves the built-in
-    /// fallback as the default. Returns the templates whose labels changed,
-    /// as stored. Fails with [`Error::TemplateNotFound`] when `name` is no
-    /// template.
-    fn set_default(&self, name: Option<String>) -> BoxFuture<'_, Result<Vec<CustomSource>>>;
+    /// Points the platform default at `target` and returns the pointer's
+    /// version.
+    fn set_default(
+        &self,
+        target: TemplateTarget,
+        actor: Option<String>,
+    ) -> BoxFuture<'_, Result<String>>;
 }
 
-/// Templates as labeled ConfigMaps of one namespace.
-pub struct ConfigMapStore {
-    api: Api<ConfigMap>,
-    /// Serializes default changes, which touch several ConfigMaps: two at
-    /// once could each take the label off the other's template.
-    default_lock: tokio::sync::Mutex<()>,
+/// Templates as custom resources of one namespace.
+pub struct CrdStore {
+    templates: Api<ReportTemplate>,
+    defaults: Api<ReportTemplateDefault>,
 }
 
-impl ConfigMapStore {
+/// Field manager of the server's writes.
+const FIELD_MANAGER: &str = "inspection-report-server";
+
+impl CrdStore {
     pub fn new(client: Client, namespace: &str) -> Self {
         Self {
-            api: Api::namespaced(client, namespace),
-            default_lock: tokio::sync::Mutex::new(()),
+            templates: Api::namespaced(client.clone(), namespace),
+            defaults: Api::namespaced(client, namespace),
         }
     }
 
-    /// The ConfigMap of a template. ConfigMaps without the template label
-    /// are not templates, and the API must not change them.
-    async fn get(&self, name: &str) -> Result<ConfigMap> {
-        // Anything else is no ConfigMap name, and must not reach the
-        // request path.
+    /// The object of a platform template, unless it is being deleted.
+    async fn get(&self, name: &str) -> Result<ReportTemplate> {
+        // Anything else is no template, and must not reach the request
+        // path.
         if !is_valid_name(name) {
             return Err(Error::TemplateNotFound {
                 name: name.to_owned(),
             });
         }
-        let config_map = self
-            .api
-            .get_opt(name)
+        let object = self
+            .templates
+            .get_opt(&platform_object(name))
             .await
             .map_err(|error| kube_error(name, error))?;
-        config_map
-            .filter(|config_map| {
-                is_template(config_map) && config_map.metadata.deletion_timestamp.is_none()
-            })
+        object
+            .filter(|object| object.metadata.deletion_timestamp.is_none())
             .ok_or_else(|| Error::TemplateNotFound {
                 name: name.to_owned(),
             })
     }
 }
 
-fn is_template(config_map: &ConfigMap) -> bool {
-    config_map
-        .metadata
-        .labels
-        .as_ref()
-        .and_then(|labels| labels.get(TEMPLATE_LABEL))
-        .is_some_and(|value| value == "true")
+/// Records `actor` as the one who last changed `meta`; without one, drops
+/// the record rather than keep someone else's.
+fn record_update(meta: &mut ObjectMeta, actor: Option<String>) {
+    let annotations = meta.annotations.get_or_insert_default();
+    match actor {
+        Some(actor) => annotations.insert(UPDATED_BY.to_owned(), actor),
+        None => annotations.remove(UPDATED_BY),
+    };
 }
 
-fn is_default(config_map: &ConfigMap) -> bool {
-    config_map
-        .metadata
-        .labels
-        .as_ref()
-        .and_then(|labels| labels.get(DEFAULT_LABEL))
-        .is_some_and(|value| value == "true")
-}
-
-fn stored(name: &str, config_map: &ConfigMap) -> Result<CustomSource> {
-    CustomSource::from_config_map(config_map).ok_or_else(|| {
+fn stored(name: &str, object: &ReportTemplate) -> Result<CustomSource> {
+    CustomSource::from_object(object).ok_or_else(|| {
         Error::internal(format!(
-            "the ConfigMap of template {name} has no name or is being deleted"
+            "the object of template {name} has an unexpected name or is being deleted"
         ))
     })
 }
@@ -122,24 +127,28 @@ fn kube_error(name: &str, error: kube::Error) -> Error {
     }
 }
 
-impl TemplateStore for ConfigMapStore {
-    fn create(&self, name: String, source: String) -> BoxFuture<'_, Result<CustomSource>> {
+impl TemplateStore for CrdStore {
+    fn create(
+        &self,
+        name: String,
+        source: String,
+        actor: Option<String>,
+    ) -> BoxFuture<'_, Result<CustomSource>> {
         Box::pin(async move {
-            let config_map = ConfigMap {
-                metadata: ObjectMeta {
-                    name: Some(name.clone()),
-                    labels: Some(BTreeMap::from([(
-                        TEMPLATE_LABEL.to_owned(),
-                        "true".to_owned(),
-                    )])),
-                    ..ObjectMeta::default()
-                },
-                data: Some(BTreeMap::from([(TEMPLATE_KEY.to_owned(), source)])),
-                ..ConfigMap::default()
-            };
+            let annotations = actor
+                .map(|actor| {
+                    BTreeMap::from([
+                        (CREATED_BY.to_owned(), actor.clone()),
+                        (UPDATED_BY.to_owned(), actor),
+                    ])
+                })
+                .unwrap_or_default();
+            let mut object =
+                ReportTemplate::new(&platform_object(&name), ReportTemplateSpec { source });
+            object.metadata.annotations = Some(annotations);
             let created = self
-                .api
-                .create(&PostParams::default(), &config_map)
+                .templates
+                .create(&PostParams::default(), &object)
                 .await
                 .map_err(|error| kube_error(&name, error))?;
             stored(&name, &created)
@@ -151,27 +160,25 @@ impl TemplateStore for ConfigMapStore {
         name: String,
         source: String,
         version: Option<String>,
+        actor: Option<String>,
     ) -> BoxFuture<'_, Result<CustomSource>> {
         Box::pin(async move {
-            let mut config_map = self.get(&name).await?;
+            let mut object = self.get(&name).await?;
             // Replace exactly what was read: an empty resource version would
             // make the replace unconditional, so compare here and keep the
             // one read.
-            if version.is_some_and(|version| {
-                config_map.metadata.resource_version.as_ref() != Some(&version)
-            }) {
+            if version
+                .is_some_and(|version| object.meta().resource_version.as_ref() != Some(&version))
+            {
                 return Err(Error::TemplateConflict { name });
             }
-            config_map
-                .data
-                .get_or_insert_default()
-                .insert(TEMPLATE_KEY.to_owned(), source);
-            // The resource version makes the replace fail if the ConfigMap
-            // changed since it was read, so a label removed meanwhile is
-            // never written back.
+            object.spec.source = source;
+            record_update(&mut object.metadata, actor);
+            // The resource version makes the replace fail if the object
+            // changed since it was read.
             let replaced = self
-                .api
-                .replace(&name, &PostParams::default(), &config_map)
+                .templates
+                .replace(&platform_object(&name), &PostParams::default(), &object)
                 .await
                 .map_err(|error| kube_error(&name, error))?;
             stored(&name, &replaced)
@@ -180,102 +187,51 @@ impl TemplateStore for ConfigMapStore {
 
     fn delete(&self, name: String) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            let config_map = self.get(&name).await?;
-            // Delete the ConfigMap checked above, not one relabeled or
-            // recreated since.
+            let object = self.get(&name).await?;
+            // Delete the object checked above, not one recreated since.
             let params = DeleteParams {
                 preconditions: Some(Preconditions {
-                    resource_version: config_map.metadata.resource_version.clone(),
-                    uid: config_map.metadata.uid.clone(),
+                    resource_version: object.metadata.resource_version.clone(),
+                    uid: object.metadata.uid.clone(),
                 }),
                 ..DeleteParams::default()
             };
-            self.api
-                .delete(&name, &params)
+            self.templates
+                .delete(&platform_object(&name), &params)
                 .await
                 .map_err(|error| kube_error(&name, error))?;
-            Ok(config_map.metadata.resource_version.unwrap_or_default())
+            Ok(object.metadata.resource_version.unwrap_or_default())
         })
     }
 
-    fn set_default(&self, name: Option<String>) -> BoxFuture<'_, Result<Vec<CustomSource>>> {
+    fn set_default(
+        &self,
+        target: TemplateTarget,
+        actor: Option<String>,
+    ) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            let _serialized = self.default_lock.lock().await;
-            let mut changed = Vec::new();
-            // Label the new default before unlabeling the old ones, so a
-            // failure halfway leaves it labeled and a retry finishes.
-            if let Some(name) = &name {
-                let config_map = self.get(name).await?;
-                if !is_default(&config_map) {
-                    // The resource version makes the patch fail if the
-                    // ConfigMap changed since it was checked to be a
-                    // template.
-                    let patch = json!({
-                        "metadata": {
-                            "resourceVersion": config_map.metadata.resource_version,
-                            "labels": { DEFAULT_LABEL: "true" },
-                        }
-                    });
-                    let patched = self
-                        .api
-                        .patch(name, &PatchParams::default(), &Patch::Merge(&patch))
-                        .await
-                        .map_err(|error| kube_error(name, error))?;
-                    changed.push(stored(name, &patched)?);
-                }
-            }
-            let selector = format!("{TEMPLATE_LABEL}=true,{DEFAULT_LABEL}=true");
-            let labeled = self
-                .api
-                .list(&ListParams::default().labels(&selector))
+            // Apply creates or changes the pointer in one request. The
+            // server owns the target and the record of who set it: leaving
+            // the record out drops the one it made before.
+            let annotations: BTreeMap<&str, String> =
+                actor.map(|actor| (UPDATED_BY, actor)).into_iter().collect();
+            let patch = json!({
+                "apiVersion": "inspection-report.nexus.kubesphere.io/v1alpha1",
+                "kind": "ReportTemplateDefault",
+                "metadata": { "name": PLATFORM_DEFAULT, "annotations": annotations },
+                "spec": { "template": target },
+            });
+            let params = PatchParams::apply(FIELD_MANAGER).force();
+            let applied = self
+                .defaults
+                .patch(PLATFORM_DEFAULT, &params, &Patch::Apply(&patch))
                 .await
                 .map_err(|error| {
-                    Error::internal(format!("cannot list default report templates: {error}"))
+                    Error::internal(format!("cannot set the default report template: {error}"))
                 })?;
-            // Removing the label changes nothing else, so it needs no
-            // precondition.
-            let unlabel = json!({ "metadata": { "labels": { DEFAULT_LABEL: null } } });
-            for config_map in labeled.items {
-                let Some(other) = config_map.metadata.name else {
-                    continue;
-                };
-                if name.as_ref() == Some(&other) {
-                    continue;
-                }
-                match self
-                    .api
-                    .patch(&other, &PatchParams::default(), &Patch::Merge(&unlabel))
-                    .await
-                {
-                    // The watch reports only what is still a template.
-                    Ok(patched) if is_template(&patched) => {
-                        changed.extend(CustomSource::from_config_map(&patched));
-                    }
-                    Ok(_) => {}
-                    // Deleted meanwhile: no default any more either.
-                    Err(kube::Error::Api(status)) if status.is_not_found() => {}
-                    Err(error) => return Err(kube_error(&other, error)),
-                }
-            }
-            Ok(changed)
+            Ok(applied.metadata.resource_version.unwrap_or_default())
         })
     }
-}
-
-/// Whether `name` can name a ConfigMap: a DNS subdomain (RFC 1123) of
-/// lowercase letters, digits, `-` and `.`, at most 253 characters. As in
-/// Kubernetes, the parts between dots have no length limit of their own.
-pub fn is_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 253
-        && name.split('.').all(|label| {
-            !label.is_empty()
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-        })
 }
 
 #[cfg(test)]
@@ -283,20 +239,6 @@ mod tests {
     use kube::core::Status;
 
     use super::*;
-
-    #[test]
-    fn checks_names() {
-        let longest = "a".repeat(253);
-        for name in ["a", "node-load", "v1.2", "0x", &"a".repeat(64), &longest] {
-            assert!(is_valid_name(name), "{name}");
-        }
-        let long = "a".repeat(254);
-        for name in [
-            "", "Node", "-a", "a-", "a..b", ".a", "a_b", "a/b", "中文", &long,
-        ] {
-            assert!(!is_valid_name(name), "{name}");
-        }
-    }
 
     fn api_error(code: u16, reason: &str) -> kube::Error {
         kube::Error::Api(Box::new(Status::failure("failed", reason).with_code(code)))
@@ -320,5 +262,14 @@ mod tests {
             kube_error("t", api_error(403, "Forbidden")),
             Error::Internal { .. }
         ));
+    }
+
+    #[test]
+    fn records_who_changed_a_template() {
+        let mut meta = ObjectMeta::default();
+        record_update(&mut meta, Some("alice".into()));
+        assert_eq!(meta.annotations.as_ref().unwrap()[UPDATED_BY], "alice");
+        record_update(&mut meta, None);
+        assert!(!meta.annotations.unwrap().contains_key(UPDATED_BY));
     }
 }

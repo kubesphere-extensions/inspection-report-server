@@ -9,11 +9,11 @@ server:
   # Largest request body; it carries the results of every cluster.
   max_body_bytes: 33554432
 templates:
-  # Watch ConfigMaps labeled inspection.nexus.kubesphere.io/report-template=true.
+  # Watch ReportTemplate objects and the ReportTemplateDefault pointer.
   watch: true
   # Defaults to the namespace of the service account.
   # namespace: kubesphere-system
-  # For local development, read custom templates from *.yaml files instead.
+  # For local development, read platform templates from *.yaml files instead.
   # dir: ./examples/templates
   max_bytes: 1048576
 render:

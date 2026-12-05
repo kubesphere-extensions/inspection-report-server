@@ -7,8 +7,9 @@ use report_template::{
     pdf::PdfClient,
     server::{AppState, DELIVERY_TIMEOUT, router},
     template::{
+        crd::is_valid_name,
         registry::{CustomSource, Registry, watch},
-        store::{ConfigMapStore, TemplateStore},
+        store::{CrdStore, TemplateStore},
     },
 };
 use tracing_subscriber::EnvFilter;
@@ -39,7 +40,7 @@ async fn main() -> Result<()> {
             .namespace
             .clone()
             .unwrap_or_else(|| client.default_namespace().to_owned());
-        store = Some(Arc::new(ConfigMapStore::new(client.clone(), &namespace)));
+        store = Some(Arc::new(CrdStore::new(client.clone(), &namespace)));
         tokio::spawn(watch(client, namespace, registry.clone()));
     } else {
         registry.set_ready();
@@ -85,12 +86,15 @@ fn read_dir_templates(dir: &std::path::Path) -> Result<Vec<CustomSource>> {
         let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
+        if !is_valid_name(name) {
+            tracing::warn!(path = %path.display(), "no template can have the file's name; skipped");
+            continue;
+        }
         items.push(CustomSource {
             name: name.to_owned(),
             source: std::fs::read_to_string(&path).ok(),
             version: "file".to_owned(),
-            default_label: false,
-            uid: None,
+            ..CustomSource::default()
         });
     }
     Ok(items)

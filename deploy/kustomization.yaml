@@ -1,6 +1,11 @@
 # Deploys the report server into the namespace of the inspection service
-# and registers it with Nexus. Apply with `kubectl apply -k deploy/`, then
-# mark the APIService available as README.md describes.
+# and registers it with Nexus. Apply the CRDs first, then the rest, and
+# mark the APIService available as README.md describes:
+#
+#   kubectl apply -f deploy/crds/
+#   kubectl apply -k deploy/
+#
+# The CRDs are listed here too, so `kubectl apply -k` keeps them current.
 #
 # Namespaced objects name service-inspection themselves: kustomize's
 # namespace field would also stamp it on the cluster-scoped Nexus objects,
@@ -13,24 +18,40 @@ labels:
       app.kubernetes.io/part-of: inspection
     includeSelectors: false
 resources:
+  - crds/reporttemplates.yaml
+  - crds/reporttemplatedefaults.yaml
   - rbac.yaml
   - service.yaml
   - deployment.yaml
   - networkpolicy.yaml
   - apiservice.yaml
   - entry.yaml
-# Report templates beyond the built-in generic one, one ConfigMap each; the
-# ConfigMap name is the template name. Drop or patch them per environment;
-# the server falls back to generic when none loads.
+  - templates.yaml
+# Platform templates beyond the built-in generic one: templates.yaml holds
+# their objects and templates/ their sources, which the replacements below
+# copy in. The ConfigMap only carries them and is not deployed. Drop or
+# patch the templates per environment; the server falls back to generic
+# when none loads. Applying again overwrites changes made through the API.
 configMapGenerator:
-  - name: customized
+  - name: report-template-sources
     namespace: service-inspection
     files:
-      - template.yaml=templates/customized.yaml
+      - customized=templates/customized.yaml
     options:
       disableNameSuffixHash: true
-      labels:
-        inspection.nexus.kubesphere.io/report-template: "true"
+      annotations:
+        config.kubernetes.io/local-config: "true"
+replacements:
+  - source:
+      kind: ConfigMap
+      name: report-template-sources
+      fieldPath: data.customized
+    targets:
+      - select:
+          kind: ReportTemplate
+          name: platform.customized
+        fieldPaths:
+          - spec.source
 images:
   # Use a `-debug` tag, such as main-debug, for an image with a shell.
   - name: hub.kubesphere.com.cn/kubesphere/inspection-report-server

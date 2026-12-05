@@ -38,17 +38,17 @@
 
 | 类别 | 来源 | 特点与适用场景 |
 | --- | --- | --- |
-| 内置兜底模板 `generic` | 编译进服务镜像（[`crates/report-template/src/template/builtin/generic.yaml`](../crates/report-template/src/template/builtin/generic.yaml)） | 只读，不可修改或删除，同名 ConfigMap 会被忽略。适用于任何规则组；当未配置默认模板、自定义模板加载失败或本地无 Kubernetes 运行时作为兜底。 |
-| 随部署下发的模板 `customized` | 位于 [`deploy/templates/customized.yaml`](../deploy/templates/customized.yaml)，由 `deploy/kustomization.yaml` 生成同名 ConfigMap | 不编译进镜像（`builtin: false`），依赖 `cmft` 规则组（集群健康看板）。各环境可在 Kustomize overlay 中删除、替换或补充。 |
-| 自定义模板 | 报告服务所在命名空间（默认 `service-inspection`）下带 `inspection.nexus.kubesphere.io/report-template: "true"` 标签的 ConfigMap | ConfigMap 名称即模板名，内容放在 `data["template.yaml"]`。可通过写接口、`kubectl`/Helm 或 Kustomize overlay 管理，变更秒级生效。 |
+| 内置兜底模板 `generic` | 编译进服务镜像（[`crates/report-template/src/template/builtin/generic.yaml`](../crates/report-template/src/template/builtin/generic.yaml)） | 只读，不可修改或删除，同名的平台模板会被忽略。适用于任何规则组；当未配置默认模板、默认模板已删除或无法加载，或本地无 Kubernetes 运行时作为兜底。 |
+| 随部署下发的模板 `customized` | 内容位于 [`deploy/templates/customized.yaml`](../deploy/templates/customized.yaml)，由 `deploy/kustomization.yaml` 填入 `deploy/templates.yaml` 中的 `ReportTemplate/platform.customized` | 不编译进镜像（`builtin: false`），依赖 `cmft` 规则组（集群健康看板）。各环境可在 Kustomize overlay 中删除、替换或补充。 |
+| 平台模板 | 报告服务所在命名空间（默认 `service-inspection`）下的 `ReportTemplate` 对象 | 对象名为 `platform.<模板名>`，内容放在 `spec.source`；模板名为 1 至 63 个小写字母、数字或 `-`。可通过写接口、`kubectl`/Helm 或 Kustomize overlay 管理，变更秒级生效。 |
 
 ### 1.3 平台默认模板规则
 
-报告请求未指定 `template` 字段时，报告服务按以下规则选择模板：
+报告请求未指定 `template` 字段时，报告服务按默认模板指针 `ReportTemplateDefault/platform` 选择模板：
 
-1. 优先从**可渲染**（状态为 `ready` 或保留了上一可用版本的 `stale`）且带 `inspection.nexus.kubesphere.io/default-template: "true"` 标签的自定义模板中选择。
-2. 若有多个自定义模板带该标签，按模板名称字典序跳过从未加载成功（`failed`）的条目，选中第一个可渲染的带标签模板；同时所有带该标签的模板（含 `failed`）都会列在 `GET /templates` 的 `defaultConflict` 字段中提示冲突。
-3. 只有在没有任何可渲染的带标签自定义模板时，才回退使用内置 `generic`。
+1. 指针指向的模板存在且**可渲染**（状态为 `ready` 或保留了上一可用版本的 `stale`）时使用它。指针由 `PUT /default-template` 设置，`spec.template` 为 `{scope: platform, name: <模板名>}` 或 `{scope: builtin, name: generic}`。
+2. 没有指针，或指向的模板已删除、从未加载成功（`failed`）时，回退使用内置 `generic`。指针不会因模板删除而改变：同名模板再次创建后重新生效。
+3. `GET /templates` 的 `defaultTemplate` 是指针本身，条目的 `default` 标出实际生效的模板。
 
 ### 1.4 推荐开发流
 
@@ -62,7 +62,7 @@
 POST /previews 试算模板 ──▶ 检查校验问题（issues）与错误积木
    │
    ▼
-发布到集群（写接口 / ConfigMap / Kustomize overlay）
+发布到集群（写接口 / ReportTemplate 对象 / Kustomize overlay）
    │
    ▼
 POST /reports & POST /reports/export 验证页面文档与 PDF 效果
@@ -753,7 +753,7 @@ REPORT="$NEXUS/kapis/inspection-report.nexus.kubesphere.io/v1alpha1"
 # 1. 查看所有模板及状态（ready / stale / failed）与默认模板冲突
 curl -sH "$AUTH" "$REPORT/templates" | jq .
 
-# 2. 新建模板（name 须为 1–253 位小写字母、数字、'-' 或 '.'，首尾为字母或数字），成功返回 201
+# 2. 新建模板（name 须为 1–63 位小写字母、数字或 '-'，首尾为字母或数字），成功返回 201
 jq -n --rawfile s ./my-templates/node-load.yaml '{name: "node-load", source: $s}' |
   curl -sH "$AUTH" -H 'Content-Type: application/json' \
     -X POST "$REPORT/templates" -d @-
@@ -776,28 +776,24 @@ curl -sH "$AUTH" -H 'Content-Type: application/json' \
 ```
 
 关键行为说明：
-- **即时生效与 202 响应**：返回 `201`/`200`/`204` 时，服务内存中的模板表已经同步本次写入，后续报告请求可立即使用。若 watch 在 5 秒内未收到本次事件（如连接重连中），接口返回 `202 Accepted`，表示 ConfigMap 已保存，待 watch 同步后生效。
-- **保留标签**：`PUT` 更新只替换 `data["template.yaml"]`，保留 ConfigMap 上的其他标签（如 `default-template`）。
-- **409 冲突场景**：内置模板（`generic`）不可修改/删除/同名新建；名称已被不带模板标签的普通 ConfigMap 占用；`version` 过期；服务以 `templates.dir` 启动或关闭了 `templates.watch`。
-- **删除影响**：删除不校验巡检任务引用；之后再请求该模板返回 `404`。
-- **设置默认模板**：给指定模板加 `default-template` 标签并去掉其他模板上的该标签，同时消除 `defaultConflict`；指定的模板不存在或无法渲染（`failed`）时返回 `404`；指定 `generic` 时去掉所有该标签，回退到内置模板。
+- **即时生效与 202 响应**：返回 `201`/`200`/`204` 时，服务内存中的模板表已经同步本次写入，后续报告请求可立即使用。若 watch 在 5 秒内未收到本次事件（如连接重连中），接口返回 `202 Accepted`，表示对象已保存，待 watch 同步后生效。
+- **创建者与修改者**：经 Nexus 调用时，新建与更新以 `X-Remote-User` 记录创建者与最后修改者，模板列表与详情返回 `createdBy`、`updatedBy`。
+- **409 冲突场景**：内置模板（`generic`）不可修改/删除/同名新建；名称已被占用；`version` 过期；服务以 `templates.dir` 启动或关闭了 `templates.watch`。
+- **删除影响**：删除不校验巡检任务引用；之后再请求该模板返回 `404`。删除的若是默认模板，报告回退到 `generic`。
+- **设置默认模板**：只改写默认模板指针，不改动任何模板；指定的模板不存在或无法渲染（`failed`）时返回 `404`；指定 `generic` 时指向内置模板。
 
-### 8.2 方式二：通过 `kubectl` / Helm 直接管理 ConfigMap
+### 8.2 方式二：通过 `kubectl` / Helm 直接管理 ReportTemplate
 
-在报告服务所在命名空间（默认 `service-inspection`）创建带标签的 ConfigMap（完整示例见 [`examples/template-configmap.yaml`](../examples/template-configmap.yaml)）：
+在报告服务所在命名空间（默认 `service-inspection`）创建 `ReportTemplate` 对象（完整示例见 [`examples/report-template.yaml`](../examples/report-template.yaml)）：
 
 ```yaml
-apiVersion: v1
-kind: ConfigMap
+apiVersion: inspection-report.nexus.kubesphere.io/v1alpha1
+kind: ReportTemplate
 metadata:
-  name: node-load
+  name: platform.node-load    # platform.<模板名>
   namespace: service-inspection
-  labels:
-    inspection.nexus.kubesphere.io/report-template: "true"
-    # 取消下行注释可将其设为平台默认模板
-    # inspection.nexus.kubesphere.io/default-template: "true"
-data:
-  template.yaml: |
+spec:
+  source: |
     schemaVersion: 1
     defaultLanguage: zh
     title: 节点负载报告
@@ -805,10 +801,22 @@ data:
       ...
 ```
 
+设为平台默认模板时再创建指针（也可以调用 `PUT /default-template`）：
+
+```yaml
+apiVersion: inspection-report.nexus.kubesphere.io/v1alpha1
+kind: ReportTemplateDefault
+metadata:
+  name: platform
+  namespace: service-inspection
+spec:
+  template: { scope: platform, name: node-load }
+```
+
 应用与验证：
 
 ```bash
-kubectl apply -f template-configmap.yaml
+kubectl apply -f report-template.yaml
 # 几秒内自动通过 watch 生效，无需重启 Pod；可通过接口确认状态为 ready
 curl -sH "$AUTH" "$REPORT/templates" | jq '.items[] | {name, status, default, issues}'
 ```
@@ -817,9 +825,9 @@ curl -sH "$AUTH" "$REPORT/templates" | jq '.items[] | {name, status, default, is
 
 ### 8.3 方式三：通过 Kustomize Overlay 管理随部署下发的模板
 
-[`deploy/kustomization.yaml`](../deploy/kustomization.yaml) 通过 `configMapGenerator` 将 `deploy/templates/` 中的模板（目前为 `customized`）生成同名 ConfigMap 随服务一同部署。各交付环境应使用 Kustomize overlay 按需定制：
+[`deploy/templates.yaml`](../deploy/templates.yaml) 中是随服务部署的 `ReportTemplate` 对象（目前为 `platform.customized`），[`deploy/kustomization.yaml`](../deploy/kustomization.yaml) 以一个不部署的辅助 ConfigMap 和 `replacements` 把 `deploy/templates/` 中同名文件的内容填入 `spec.source`。各交付环境应使用 Kustomize overlay 按需定制：
 
-- **不需要 `customized`**：在 overlay 中通过 `$patch: delete` 移除（已存在的 ConfigMap 需手动 `kubectl delete` 或使用 `kubectl apply --prune`）：
+- **不需要 `customized`**：在 overlay 中通过 `$patch: delete` 移除（已存在的对象需手动 `kubectl delete` 或使用 `kubectl apply --prune`）：
 
   ```yaml
   apiVersion: kustomize.config.k8s.io/v1beta1
@@ -829,27 +837,40 @@ curl -sH "$AUTH" "$REPORT/templates" | jq '.items[] | {name, status, default, is
   patches:
     - patch: |-
         $patch: delete
-        apiVersion: v1
-        kind: ConfigMap
+        apiVersion: inspection-report.nexus.kubesphere.io/v1alpha1
+        kind: ReportTemplate
         metadata:
-          name: customized
+          name: platform.customized
           namespace: service-inspection
   ```
 
-- **替换 `customized` 为本环境版本**：在 overlay 中使用 `behavior: replace`：
+- **替换 `customized` 为本环境版本**：清单的辅助 ConfigMap 在清单构建完时已丢弃，overlay 要自带一个，再用 `replacements` 填入：
 
   ```yaml
   configMapGenerator:
-    - name: customized
-      namespace: service-inspection
-      behavior: replace
+    - name: overlay-template-sources
       files:
-        - template.yaml=templates/customized.yaml
+        - customized=templates/customized.yaml
+      options:
+        disableNameSuffixHash: true
+        annotations:
+          config.kubernetes.io/local-config: "true"
+  replacements:
+    - source:
+        kind: ConfigMap
+        name: overlay-template-sources
+        fieldPath: data.customized
+      targets:
+        - select:
+            kind: ReportTemplate
+            name: platform.customized
+          fieldPaths:
+            - spec.source
   ```
 
-- **随部署新增模板**：在 overlay 的 `configMapGenerator` 中照样登记一项（带 `disableNameSuffixHash: true` 与 `inspection.nexus.kubesphere.io/report-template: "true"` 标签）。
+- **随部署新增模板**：在 overlay 中加一个 `ReportTemplate` 对象（`spec.source` 可直接写入，或照上例从文件填入）。
 
-> **注意**：重新执行 `kubectl apply -k` 会把清单管理的 ConfigMap 恢复为 Git/清单中的内容，覆盖经写接口或 `kubectl edit` 所做的在线修改。**长期保留的变更应写入 overlay；纯在线通过接口维护的模板不要放入部署清单。**
+> **注意**：重新执行 `kubectl apply -k` 会把清单管理的对象恢复为 Git/清单中的内容，覆盖经写接口或 `kubectl edit` 所做的在线修改。**长期保留的变更应写入 overlay；纯在线通过接口维护的模板不要放入部署清单。**
 
 ---
 
@@ -878,6 +899,6 @@ curl -sH "$AUTH" "$REPORT/templates" | jq '.items[] | {name, status, default, is
 | `... has more than 5000 items` | `table.rows`、`forEach` 或 `product()` 元素超过上限 | 为表格添加 `limit`（如 `limit: 200`），或在表达式中先过滤、聚合。 |
 | 某块区域渲染为错误积木 | 过滤器参数不合法（如 `datetime` 格式无效、`percent` 精度 > 100）、类型不匹配或表达式耗尽 fuel | 查看错误积木中的 `path`（如 `blocks[2].blocks[0]`）和 `message`，结合 `POST /previews` 定位修正。 |
 | `GET /templates` 中状态为 `stale` 或 `failed` | 通过 `kubectl`/Helm 写入了不合法的 YAML 或表达式 | 查看该条目的 `issues` 字段修复后重新 apply；推荐先用 `POST /previews` 校验再部署。 |
-| 写接口返回 `409 Conflict` | 尝试修改内置 `generic`、名称被非模板 ConfigMap 占用、乐观锁 `version` 过期，或服务运行在本地目录模式 | 确认模板名未冲突；先 `GET /templates/{name}` 获取最新 `version`；确认集群模式开启了 `templates.watch: true`。 |
+| 写接口返回 `409 Conflict` | 尝试修改内置 `generic`、名称已被占用、乐观锁 `version` 过期，或服务运行在本地目录模式 | 确认模板名未冲突；先 `GET /templates/{name}` 获取最新 `version`；确认集群模式开启了 `templates.watch: true`。 |
 | 导出 PDF 返回失败 | 巡检记录尚未结束（`phase` 非终态）、所有集群均失败无有效数据，或 `name` 超过 200 字符 | 先通过 `POST /reports` 检查 `failedClusters` 与 `task.phase`，确认至少有一个健康集群。 |
 | 通过接口修改的模板过段时间被还原 | 该模板同时由 `deploy/kustomization.yaml` 管理，重新 `kubectl apply -k` 覆盖了在线修改 | 将长期修改写入 Kustomize overlay，或把该模板从清单中移除后纯接口维护。 |

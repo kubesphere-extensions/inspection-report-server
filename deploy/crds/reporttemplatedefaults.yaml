@@ -1,0 +1,58 @@
+# Generated from crates/report-template/src/template/crd.rs by
+# `UPDATE_SCHEMAS=1 cargo test crds_are_current`; do not edit.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: reporttemplatedefaults.inspection-report.nexus.kubesphere.io
+spec:
+  group: inspection-report.nexus.kubesphere.io
+  names:
+    kind: ReportTemplateDefault
+    plural: reporttemplatedefaults
+    singular: reporttemplatedefault
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.template.scope
+      name: Scope
+      type: string
+    - jsonPath: .spec.template.name
+      name: Template
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: The default template of a scope. The object named platform points at the platform default.
+        properties:
+          spec:
+            description: |-
+              The default template of a scope, which reports use when they name none.
+              The object named `platform` points at the platform default; with none,
+              or when the template it names is gone or does not load, reports use the
+              built-in `generic`.
+            properties:
+              template:
+                description: A template by scope and name.
+                properties:
+                  name:
+                    type: string
+                  scope:
+                    description: |-
+                      `builtin` or `platform`. A string rather than an enum, so that
+                      installed CRDs take scopes added later.
+                    type: string
+                required:
+                - name
+                - scope
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+            required:
+            - template
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+        required:
+        - spec
+        title: ReportTemplateDefault
+        type: object
+    served: true
+    storage: true

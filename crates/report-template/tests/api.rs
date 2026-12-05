@@ -21,7 +21,8 @@ use report_template::{
     record::PLAN_NAME_LABEL,
     server::{AppState, DELIVERY_TIMEOUT, router},
     template::{
-        registry::{CustomSource, Registry},
+        crd::TemplateTarget,
+        registry::{CustomSource, DefaultPointer, Registry},
         store::TemplateStore,
     },
 };
@@ -102,8 +103,8 @@ fn custom_template(version: &str, source: &str) -> CustomSource {
         name: "custom".into(),
         source: Some(source.into()),
         version: version.into(),
-        default_label: false,
         uid: Some("uid-custom".into()),
+        ..CustomSource::default()
     }
 }
 
@@ -122,13 +123,14 @@ enum Watch {
     Stalled,
 }
 
-/// Templates in memory, as ConfigMaps would hold them, starting with the
-/// `custom` template the registry has, delivered to the registry as the
-/// ConfigMap watch would.
+/// Templates in memory, as their objects would hold them, starting with
+/// the `custom` template the registry has, delivered to the registry as the
+/// watch would.
 struct MemoryStore {
     registry: Arc<Registry>,
     watch: Watch,
     templates: Mutex<BTreeMap<String, CustomSource>>,
+    default: Mutex<Option<DefaultPointer>>,
     next_version: Mutex<u64>,
 }
 
@@ -137,6 +139,7 @@ struct MemoryStore {
 enum Event {
     Apply(CustomSource),
     Delete(String, String),
+    Default(Option<DefaultPointer>),
 }
 
 impl MemoryStore {
@@ -148,6 +151,7 @@ impl MemoryStore {
                 "custom".to_owned(),
                 custom_template("7", CUSTOM),
             )])),
+            default: Mutex::new(None),
             next_version: Mutex::new(8),
         }
     }
@@ -162,6 +166,7 @@ impl MemoryStore {
         match event {
             Event::Apply(item) => registry.apply(item),
             Event::Delete(name, uid) => registry.remove(&name, Some(&uid)),
+            Event::Default(pointer) => registry.set_default(pointer),
         }
     }
 
@@ -181,6 +186,9 @@ impl MemoryStore {
                     }
                     Event::Delete(name, _) => {
                         templates.remove(name);
+                    }
+                    Event::Default(pointer) => {
+                        *self.default.lock().unwrap() = pointer.clone();
                     }
                 }
                 drop(templates);
@@ -210,7 +218,12 @@ impl MemoryStore {
 }
 
 impl TemplateStore for MemoryStore {
-    fn create(&self, name: String, source: String) -> BoxFuture<'_, Result<CustomSource>> {
+    fn create(
+        &self,
+        name: String,
+        source: String,
+        actor: Option<String>,
+    ) -> BoxFuture<'_, Result<CustomSource>> {
         Box::pin(async move {
             let item = {
                 let mut templates = self.templates.lock().unwrap();
@@ -223,7 +236,8 @@ impl TemplateStore for MemoryStore {
                     source: Some(source),
                     uid: Some(format!("uid-{name}-{version}")),
                     version,
-                    default_label: false,
+                    created_by: actor.clone(),
+                    updated_by: actor,
                 };
                 templates.insert(name.clone(), item.clone());
                 item
@@ -242,6 +256,7 @@ impl TemplateStore for MemoryStore {
         name: String,
         source: String,
         version: Option<String>,
+        actor: Option<String>,
     ) -> BoxFuture<'_, Result<CustomSource>> {
         Box::pin(async move {
             let (item, previous) = {
@@ -255,6 +270,7 @@ impl TemplateStore for MemoryStore {
                 let previous = item.clone();
                 item.version = self.version();
                 item.source = Some(source);
+                item.updated_by = actor;
                 (item.clone(), previous)
             };
             self.written(
@@ -288,35 +304,28 @@ impl TemplateStore for MemoryStore {
         })
     }
 
-    fn set_default(&self, name: Option<String>) -> BoxFuture<'_, Result<Vec<CustomSource>>> {
+    fn set_default(
+        &self,
+        target: TemplateTarget,
+        actor: Option<String>,
+    ) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            let mut changed = Vec::new();
-            {
-                let mut templates = self.templates.lock().unwrap();
-                if let Some(name) = &name
-                    && !templates.contains_key(name)
-                {
-                    return Err(Error::TemplateNotFound { name: name.clone() });
-                }
-                for item in templates.values_mut() {
-                    let default = name.as_ref() == Some(&item.name);
-                    if item.default_label != default {
-                        let previous = item.clone();
-                        item.default_label = default;
-                        item.version = self.version();
-                        changed.push((item.clone(), previous));
-                    }
-                }
-            }
-            for (item, previous) in &changed {
-                let item = item.clone();
-                self.written(
-                    Event::Apply(item.clone()),
-                    Event::Apply(previous.clone()),
-                    || Event::Apply(item),
-                );
-            }
-            Ok(changed.into_iter().map(|(item, _)| item).collect())
+            let (pointer, previous) = {
+                let mut default = self.default.lock().unwrap();
+                let pointer = DefaultPointer {
+                    target,
+                    version: self.version(),
+                    updated_by: actor,
+                };
+                (pointer.clone(), default.replace(pointer))
+            };
+            let version = pointer.version.clone();
+            self.written(
+                Event::Default(Some(pointer.clone())),
+                Event::Default(previous),
+                || Event::Default(Some(pointer)),
+            );
+            Ok(version)
         })
     }
 }
@@ -362,7 +371,21 @@ async fn call(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Vec<u8>, http::HeaderMap) {
-    let request = Request::builder().method(method).uri(uri);
+    call_as(app, None, method, uri, body).await
+}
+
+/// A call Nexus forwards for `user`.
+async fn call_as(
+    app: &Router,
+    user: Option<&str>,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Vec<u8>, http::HeaderMap) {
+    let mut request = Request::builder().method(method).uri(uri);
+    if let Some(user) = user {
+        request = request.header("x-remote-user", user);
+    }
     let request = match body {
         Some(body) => request
             .header(header::CONTENT_TYPE, "application/json")
@@ -893,6 +916,7 @@ async fn creates_updates_and_deletes_templates() {
         ("generic", StatusCode::CONFLICT),
         ("Mine", StatusCode::BAD_REQUEST),
         ("a/b", StatusCode::BAD_REQUEST),
+        ("v1.2", StatusCode::BAD_REQUEST),
         ("", StatusCode::BAD_REQUEST),
     ] {
         let (status, body, _) = call(
@@ -990,6 +1014,71 @@ async fn creates_updates_and_deletes_templates() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn records_who_created_and_changed_templates() {
+    let app = app();
+    let (status, body, _) = call_as(
+        &app,
+        Some("alice"),
+        "POST",
+        &api("/templates"),
+        Some(json!({ "name": "mine", "source": CUSTOM })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created = json_of(&body);
+    assert_eq!(
+        (&created["createdBy"], &created["updatedBy"]),
+        (&json!("alice"), &json!("alice"))
+    );
+
+    let (status, _, _) = call_as(
+        &app,
+        Some("bob"),
+        "PUT",
+        &api("/templates/mine"),
+        Some(json!({ "source": CUSTOM })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, body, _) = call(&app, "GET", &api("/templates"), None).await;
+    let list = json_of(&body);
+    let item = |name: &str| {
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let mine = item("mine");
+    assert_eq!(
+        (&mine["createdBy"], &mine["updatedBy"]),
+        (&json!("alice"), &json!("bob"))
+    );
+    // Built-ins have no one to name.
+    let generic = item("generic");
+    assert_eq!(
+        (&generic["createdBy"], &generic["updatedBy"]),
+        (&Value::Null, &Value::Null)
+    );
+
+    // A change without a user drops the record rather than keep bob's.
+    let (_, body, _) = call(
+        &app,
+        "PUT",
+        &api("/templates/mine"),
+        Some(json!({ "source": CUSTOM })),
+    )
+    .await;
+    let updated = json_of(&body);
+    assert_eq!(
+        (&updated["createdBy"], &updated["updatedBy"]),
+        (&json!("alice"), &Value::Null)
+    );
 }
 
 #[tokio::test]
@@ -1163,25 +1252,19 @@ async fn writes_to_names_no_template_can_have_find_nothing() {
     }
 }
 
-/// The templates the list marks as default and as labeled default, and the
-/// reported conflict.
-async fn defaults(app: &Router) -> (Vec<String>, Vec<String>, Value) {
+/// The templates the list marks as default, and the default it reports
+/// as set.
+async fn defaults(app: &Router) -> (Vec<String>, Value) {
     let (_, body, _) = call(app, "GET", &api("/templates"), None).await;
     let list = json_of(&body);
-    let names = |field: &str| {
-        list["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|item| item[field] == true)
-            .map(|item| item["name"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    (
-        names("default"),
-        names("defaultLabel"),
-        list["defaultConflict"].clone(),
-    )
+    let names = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["default"] == true)
+        .map(|item| item["name"].as_str().unwrap().to_owned())
+        .collect();
+    (names, list["defaultTemplate"].clone())
 }
 
 async fn set_default(app: &Router, body: Value) -> StatusCode {
@@ -1214,37 +1297,43 @@ async fn sets_the_default_template() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(report_template(&app).await, "generic");
+    assert_eq!(defaults(&app).await, (vec!["generic".into()], Value::Null));
 
-    assert_eq!(
-        set_default(&app, json!({ "name": "custom" })).await,
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(
-        defaults(&app).await,
-        (vec!["custom".into()], vec!["custom".into()], json!([]))
-    );
-    assert_eq!(report_template(&app).await, "custom");
-
-    // The label moves: one default, no conflict.
-    assert_eq!(
-        set_default(&app, json!({ "name": "mine" })).await,
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(
-        defaults(&app).await,
-        (vec!["mine".into()], vec!["mine".into()], json!([]))
-    );
-    assert_eq!(report_template(&app).await, "mine");
-
-    // Again changes nothing.
     let versions = (
         version_of(&app, "mine").await,
         version_of(&app, "custom").await,
     );
+    let (status, _, _) = call_as(
+        &app,
+        Some("alice"),
+        "PUT",
+        &api("/default-template"),
+        Some(json!({ "name": "custom" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        defaults(&app).await,
+        (
+            vec!["custom".into()],
+            json!({ "scope": "platform", "name": "custom", "updatedBy": "alice" })
+        )
+    );
+    assert_eq!(report_template(&app).await, "custom");
+
     assert_eq!(
         set_default(&app, json!({ "name": "mine" })).await,
         StatusCode::NO_CONTENT
     );
+    assert_eq!(
+        defaults(&app).await,
+        (
+            vec!["mine".into()],
+            json!({ "scope": "platform", "name": "mine", "updatedBy": null })
+        )
+    );
+    assert_eq!(report_template(&app).await, "mine");
+    // The pointer moves; the templates stay as they were.
     assert_eq!(
         (
             version_of(&app, "mine").await,
@@ -1253,16 +1342,32 @@ async fn sets_the_default_template() {
         versions
     );
 
-    // The built-in fallback: no label left.
     assert_eq!(
         set_default(&app, json!({ "name": "generic" })).await,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
         defaults(&app).await,
-        (vec!["generic".into()], vec![], json!([]))
+        (
+            vec!["generic".into()],
+            json!({ "scope": "builtin", "name": "generic", "updatedBy": null })
+        )
     );
     assert_eq!(report_template(&app).await, "generic");
+
+    // Deleting the default falls back to generic; the pointer stays.
+    set_default(&app, json!({ "name": "mine" })).await;
+    let (status, _, _) = call(&app, "DELETE", &api("/templates/mine"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        defaults(&app).await,
+        (
+            vec!["generic".into()],
+            json!({ "scope": "platform", "name": "mine", "updatedBy": null })
+        )
+    );
+    assert_eq!(report_template(&app).await, "generic");
+    set_default(&app, json!({ "name": "generic" })).await;
 
     for (body, expected) in [
         (json!({ "name": "missing" }), StatusCode::NOT_FOUND),
@@ -1285,8 +1390,8 @@ async fn only_templates_that_load_can_be_the_default() {
             name: "broken".into(),
             source: Some("schemaVersion: 1\n".into()),
             version: "1".into(),
-            default_label: false,
             uid: Some("uid-broken".into()),
+            ..CustomSource::default()
         });
         Some(Arc::new(MemoryStore::new(registry, Watch::InOrder)))
     });

@@ -1,6 +1,7 @@
 //! The templates the server knows: built-in ones compiled into the binary
-//! and custom ones read from labeled ConfigMaps. A custom template that
-//! fails to load keeps its last good version.
+//! and platform templates read from `ReportTemplate` objects, with the
+//! `ReportTemplateDefault` pointer to the platform default. A custom
+//! template that fails to load keeps its last good version.
 //!
 //! Only the watch changes custom templates, in the order Kubernetes made
 //! the changes. Template writes wait until the watch delivered them
@@ -16,38 +17,40 @@ use std::{
     time::Duration,
 };
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use futures::StreamExt;
-use k8s_openapi::api::core::v1::ConfigMap;
 use kube::{
     Api, Client,
+    api::ObjectMeta,
     runtime::{WatchStreamExt, watcher},
 };
 use report_document::TemplateRef;
 use serde::Serialize;
 
-use super::{BUILTIN_TEMPLATES, FALLBACK_TEMPLATE, ReportTemplate, is_builtin_name, parse};
+use super::{
+    BUILTIN_TEMPLATES, FALLBACK_TEMPLATE, ReportTemplate,
+    crd::{
+        self, BUILTIN_SCOPE, CREATED_BY, PLATFORM_DEFAULT, PLATFORM_SCOPE, ReportTemplateDefault,
+        TemplateTarget, UPDATED_BY, platform_name,
+    },
+    is_builtin_name, parse,
+};
 use crate::{
     engine::Engine,
     error::{Error, Result, TemplateIssue},
 };
-
-/// Label that marks a ConfigMap as a report template.
-pub const TEMPLATE_LABEL: &str = "inspection.nexus.kubesphere.io/report-template";
-/// Label that marks the platform default template.
-pub const DEFAULT_LABEL: &str = "inspection.nexus.kubesphere.io/default-template";
-/// ConfigMap key that holds the template.
-pub const TEMPLATE_KEY: &str = "template.yaml";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TemplateEntry {
     pub name: String,
     pub builtin: bool,
-    /// Whether the entry carries the default label.
-    pub default_label: bool,
-    /// ConfigMap resource version, or the server version for built-ins.
+    /// Resource version of the object, or the server version for built-ins.
     pub version: String,
+    /// Who created the template and who last changed it, as Nexus named
+    /// them; unknown for templates written without Nexus.
+    pub created_by: Option<String>,
+    pub updated_by: Option<String>,
     /// The template as last read, valid or not.
     #[serde(skip)]
     pub source: String,
@@ -56,7 +59,7 @@ pub struct TemplateEntry {
     pub loaded: Option<(Arc<ReportTemplate>, String)>,
     /// Why the last read failed.
     pub issues: Vec<TemplateIssue>,
-    /// UID of the ConfigMap.
+    /// UID of the object.
     #[serde(skip)]
     pub uid: Option<String>,
 }
@@ -80,41 +83,61 @@ impl TemplateEntry {
     }
 }
 
-/// A custom template as a ConfigMap holds it.
-#[derive(Debug, Clone)]
+/// A custom template as its object holds it.
+#[derive(Debug, Clone, Default)]
 pub struct CustomSource {
     pub name: String,
+    /// The template; none when it could not be read.
     pub source: Option<String>,
     pub version: String,
-    pub default_label: bool,
-    /// UID of the ConfigMap, which identifies its deletion.
+    /// UID of the object, which identifies its deletion.
     pub uid: Option<String>,
+    pub created_by: Option<String>,
+    pub updated_by: Option<String>,
 }
 
 impl CustomSource {
-    /// The template a ConfigMap holds; none for a ConfigMap being deleted,
-    /// which finalizers may keep for a while after the delete succeeded.
-    pub fn from_config_map(config_map: &ConfigMap) -> Option<Self> {
-        if config_map.metadata.deletion_timestamp.is_some() {
+    /// The platform template an object holds; none for other scopes and for
+    /// an object being deleted, which finalizers may keep for a while after
+    /// the delete succeeded.
+    pub fn from_object(object: &crd::ReportTemplate) -> Option<Self> {
+        if object.metadata.deletion_timestamp.is_some() {
             return None;
         }
-        let name = config_map.metadata.name.clone()?;
-        let labels = config_map.metadata.labels.clone().unwrap_or_default();
+        let name = platform_name(object.metadata.name.as_deref()?)?;
         Some(Self {
-            name,
-            source: config_map
-                .data
-                .as_ref()
-                .and_then(|data| data.get(TEMPLATE_KEY).cloned()),
-            version: config_map
-                .metadata
-                .resource_version
-                .clone()
-                .unwrap_or_default(),
-            default_label: labels
-                .get(DEFAULT_LABEL)
-                .is_some_and(|value| value == "true"),
-            uid: config_map.metadata.uid.clone(),
+            name: name.to_owned(),
+            source: Some(object.spec.source.clone()),
+            version: object.metadata.resource_version.clone().unwrap_or_default(),
+            uid: object.metadata.uid.clone(),
+            created_by: annotation(&object.metadata, CREATED_BY),
+            updated_by: annotation(&object.metadata, UPDATED_BY),
+        })
+    }
+}
+
+fn annotation(meta: &ObjectMeta, key: &str) -> Option<String> {
+    meta.annotations.as_ref()?.get(key).cloned()
+}
+
+/// The pointer to the platform default template, as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultPointer {
+    pub target: TemplateTarget,
+    pub version: String,
+    pub updated_by: Option<String>,
+}
+
+impl DefaultPointer {
+    /// The pointer an object holds; none for one being deleted.
+    pub fn from_object(object: &ReportTemplateDefault) -> Option<Self> {
+        if object.metadata.deletion_timestamp.is_some() {
+            return None;
+        }
+        Some(Self {
+            target: object.spec.template.clone(),
+            version: object.metadata.resource_version.clone().unwrap_or_default(),
+            updated_by: annotation(&object.metadata, UPDATED_BY),
         })
     }
 }
@@ -132,10 +155,10 @@ pub enum Change {
     /// A version of a template; resource versions name one write.
     Stored { name: String, version: String },
     /// The removal of a template the registry last had at `version`. A
-    /// delete with that version as its precondition removes exactly it;
-    /// other removals of the same ConfigMap, such as dropping the label,
-    /// happen at other versions.
+    /// delete with that version as its precondition removes exactly it.
     Deleted { name: String, version: String },
+    /// A version of the pointer to the platform default.
+    Default { version: String },
 }
 
 /// How many recent changes writes can wait for.
@@ -145,6 +168,8 @@ pub struct Registry {
     engine: Arc<Engine>,
     max_bytes: usize,
     entries: ArcSwap<BTreeMap<String, TemplateEntry>>,
+    /// The pointer to the platform default, if there is one.
+    default: ArcSwapOption<DefaultPointer>,
     ready: AtomicBool,
     /// Recent changes, oldest first.
     recent: Mutex<VecDeque<Change>>,
@@ -159,6 +184,7 @@ impl Registry {
             engine,
             max_bytes,
             entries: ArcSwap::from_pointee(BTreeMap::new()),
+            default: ArcSwapOption::empty(),
             ready: AtomicBool::new(false),
             recent: Mutex::new(VecDeque::new()),
             changes: tokio::sync::watch::Sender::new(0),
@@ -176,8 +202,9 @@ impl Registry {
                 TemplateEntry {
                     name: name.to_owned(),
                     builtin: true,
-                    default_label: false,
                     version: version.clone(),
+                    created_by: None,
+                    updated_by: None,
                     source: source.to_owned(),
                     loaded: Some((Arc::new(template), version)),
                     issues: Vec::new(),
@@ -219,7 +246,7 @@ impl Registry {
     fn is_builtin(name: &str) -> bool {
         let reserved = is_builtin_name(name);
         if reserved {
-            tracing::warn!(template = %name, "a ConfigMap takes the name of a built-in template and is ignored");
+            tracing::warn!(template = %name, "a platform template takes the name of a built-in one and is ignored");
         }
         reserved
     }
@@ -228,8 +255,9 @@ impl Registry {
         let mut entry = TemplateEntry {
             name: item.name.clone(),
             builtin: false,
-            default_label: item.default_label,
             version: item.version.clone(),
+            created_by: item.created_by.clone(),
+            updated_by: item.updated_by.clone(),
             source: item.source.clone().unwrap_or_default(),
             loaded: previous.and_then(|previous| previous.loaded.clone()),
             issues: Vec::new(),
@@ -238,7 +266,7 @@ impl Registry {
         let Some(source) = item.source else {
             entry.issues.push(TemplateIssue {
                 path: String::new(),
-                message: format!("the ConfigMap has no {TEMPLATE_KEY}"),
+                message: "the template cannot be read".to_owned(),
             });
             return entry;
         };
@@ -261,7 +289,7 @@ impl Registry {
         self.entries.rcu(|entries| {
             let mut entries = BTreeMap::clone(entries);
             let previous = entries.get(&item.name).filter(|entry| !entry.builtin);
-            // A new ConfigMap of the same name: the old one was deleted.
+            // A new object of the same name: the old one was deleted.
             replaced = previous
                 .filter(|entry| !same_object(entry, &item))
                 .map(deleted);
@@ -281,8 +309,7 @@ impl Registry {
         self.custom_entry(item, None)
     }
 
-    /// Removes a custom template whose ConfigMap, with UID `uid`, was
-    /// deleted.
+    /// Removes a custom template whose object, with UID `uid`, was deleted.
     pub fn remove(&self, name: &str, uid: Option<&str>) {
         let mut removed = None;
         self.entries.rcu(|entries| {
@@ -335,17 +362,24 @@ impl Registry {
         }
     }
 
-    /// Whether the registry took in `change`. A template that is at the
-    /// version is one, whether or not the record has aged out: writes that
-    /// change nothing keep the version and bring no event.
+    /// Whether the registry took in `change`. A template or pointer that is
+    /// at the version is one, whether or not the record has aged out:
+    /// writes that change nothing keep the version and bring no event.
     fn took(&self, change: &Change) -> bool {
-        if let Change::Stored { name, version } = change
-            && self
+        let current = match change {
+            Change::Stored { name, version } => self
                 .entries
                 .load()
                 .get(name)
-                .is_some_and(|entry| !entry.builtin && entry.version == *version)
-        {
+                .is_some_and(|entry| !entry.builtin && entry.version == *version),
+            Change::Default { version } => self
+                .default
+                .load()
+                .as_ref()
+                .is_some_and(|pointer| pointer.version == *version),
+            Change::Deleted { .. } => false,
+        };
+        if current {
             return true;
         }
         self.recent
@@ -366,7 +400,7 @@ impl Registry {
             .collect();
         let mut removed = Vec::new();
         self.entries.rcu(|entries| {
-            // Gone from the list, or listed as a new ConfigMap of the name.
+            // Gone from the list, or listed as a new object of the name.
             let previous = |entry: &TemplateEntry| {
                 listed
                     .get(entry.name.as_str())
@@ -395,26 +429,40 @@ impl Registry {
         self.took_in(removed.into_iter().chain(stored));
     }
 
-    /// The platform default: the first loadable custom template with the
-    /// default label, the built-in fallback otherwise.
+    /// Takes in the pointer to the platform default, or its removal.
+    pub fn set_default(&self, pointer: Option<DefaultPointer>) {
+        let change = pointer.as_ref().map(|pointer| Change::Default {
+            version: pointer.version.clone(),
+        });
+        self.default.store(pointer.map(Arc::new));
+        self.took_in(change);
+    }
+
+    /// The pointer to the platform default, as stored.
+    pub fn default_pointer(&self) -> Option<DefaultPointer> {
+        self.default.load().as_deref().cloned()
+    }
+
+    /// The platform default: the template the pointer names if it exists
+    /// and loads, the built-in fallback otherwise.
     pub fn default_entry(&self) -> TemplateEntry {
         let entries = self.entries.load();
-        entries
-            .values()
-            .find(|entry| entry.default_label && entry.template().is_some())
+        let pointer = self.default.load();
+        pointer
+            .as_deref()
+            .and_then(|pointer| {
+                let TemplateTarget { scope, name } = &pointer.target;
+                let entry = entries.get(name)?;
+                match scope.as_str() {
+                    BUILTIN_SCOPE => entry.builtin,
+                    PLATFORM_SCOPE => !entry.builtin && entry.template().is_some(),
+                    _ => false,
+                }
+                .then_some(entry)
+            })
             .or_else(|| entries.get(FALLBACK_TEMPLATE))
             .cloned()
             .expect("the fallback template is built in")
-    }
-
-    /// Templates with the default label, for reporting a conflict.
-    pub fn default_labels(&self) -> Vec<String> {
-        self.entries
-            .load()
-            .values()
-            .filter(|entry| entry.default_label)
-            .map(|entry| entry.name.clone())
-            .collect()
     }
 
     /// The template for a report: the one the request names, which must
@@ -433,8 +481,8 @@ impl Registry {
     }
 }
 
-/// Whether a custom entry and a listed template are one ConfigMap, as far
-/// as their UIDs tell.
+/// Whether a custom entry and a listed template are one object, as far as
+/// their UIDs tell.
 fn same_object(entry: &TemplateEntry, item: &CustomSource) -> bool {
     match (&entry.uid, &item.uid) {
         (Some(entry), Some(item)) => entry == item,
@@ -461,39 +509,77 @@ fn selection(entry: TemplateEntry) -> Selection {
     }
 }
 
-/// Keeps the registry in step with the labeled ConfigMaps of a namespace.
+/// What the watch of templates and of the default pointer delivers.
+enum Watched {
+    Template(watcher::Result<watcher::Event<crd::ReportTemplate>>),
+    Default(watcher::Result<watcher::Event<ReportTemplateDefault>>),
+}
+
+/// Keeps the registry in step with the template objects of a namespace
+/// and its pointer to the platform default. The registry is ready once
+/// both are listed.
 pub async fn watch(client: Client, namespace: String, registry: Arc<Registry>) {
-    let api: Api<ConfigMap> = Api::namespaced(client, &namespace);
-    let config = watcher::Config::default().labels(&format!("{TEMPLATE_LABEL}=true"));
-    let mut stream = watcher(api, config).default_backoff().boxed();
+    let templates = watcher(
+        Api::<crd::ReportTemplate>::namespaced(client.clone(), &namespace),
+        watcher::Config::default(),
+    )
+    .default_backoff()
+    .map(Watched::Template);
+    let defaults = watcher(
+        Api::<ReportTemplateDefault>::namespaced(client, &namespace),
+        watcher::Config::default().fields(&format!("metadata.name={PLATFORM_DEFAULT}")),
+    )
+    .default_backoff()
+    .map(Watched::Default);
+    let mut stream = futures::stream::select(templates.boxed(), defaults.boxed());
     let mut listed = Vec::new();
-    tracing::info!(%namespace, "watching report template ConfigMaps");
-    while let Some(event) = stream.next().await {
-        match event {
-            Ok(watcher::Event::Init) => listed.clear(),
-            Ok(watcher::Event::InitApply(config_map)) => {
-                listed.extend(CustomSource::from_config_map(&config_map));
+    let mut listed_default = None;
+    let (mut templates_listed, mut default_listed) = (false, false);
+    tracing::info!(%namespace, "watching report templates");
+    while let Some(watched) = stream.next().await {
+        match watched {
+            Watched::Template(Ok(watcher::Event::Init)) => listed.clear(),
+            Watched::Template(Ok(watcher::Event::InitApply(object))) => {
+                listed.extend(CustomSource::from_object(&object));
             }
-            Ok(watcher::Event::InitDone) => {
+            Watched::Template(Ok(watcher::Event::InitDone)) => {
                 registry.replace(std::mem::take(&mut listed));
-                registry.set_ready();
+                templates_listed = true;
             }
-            Ok(watcher::Event::Apply(config_map)) => {
-                if let Some(item) = CustomSource::from_config_map(&config_map) {
+            Watched::Template(Ok(watcher::Event::Apply(object))) => {
+                if let Some(item) = CustomSource::from_object(&object) {
                     registry.apply(item);
-                } else if let Some(name) = config_map.metadata.name.as_deref() {
+                } else if let Some(name) = object.metadata.name.as_deref().and_then(platform_name) {
                     // Being deleted: gone for reports already.
-                    registry.remove(name, config_map.metadata.uid.as_deref());
+                    registry.remove(name, object.metadata.uid.as_deref());
                 }
             }
-            Ok(watcher::Event::Delete(config_map)) => {
-                if let Some(name) = config_map.metadata.name.as_deref() {
-                    registry.remove(name, config_map.metadata.uid.as_deref());
+            Watched::Template(Ok(watcher::Event::Delete(object))) => {
+                if let Some(name) = object.metadata.name.as_deref().and_then(platform_name) {
+                    registry.remove(name, object.metadata.uid.as_deref());
                 }
             }
-            Err(error) => {
-                tracing::warn!(%error, "watching report template ConfigMaps failed; retrying")
+            Watched::Default(Ok(watcher::Event::Init)) => listed_default = None,
+            Watched::Default(Ok(watcher::Event::InitApply(object))) => {
+                listed_default = DefaultPointer::from_object(&object);
             }
+            Watched::Default(Ok(watcher::Event::InitDone)) => {
+                registry.set_default(listed_default.take());
+                default_listed = true;
+            }
+            Watched::Default(Ok(watcher::Event::Apply(object))) => {
+                registry.set_default(DefaultPointer::from_object(&object));
+            }
+            Watched::Default(Ok(watcher::Event::Delete(_))) => registry.set_default(None),
+            Watched::Template(Err(error)) => {
+                tracing::warn!(%error, "watching report templates failed; retrying")
+            }
+            Watched::Default(Err(error)) => {
+                tracing::warn!(%error, "watching the default report template failed; retrying")
+            }
+        }
+        if templates_listed && default_listed && !registry.is_ready() {
+            registry.set_ready();
         }
     }
 }
@@ -507,18 +593,23 @@ mod tests {
         Registry::new(Arc::new(Engine::new(Limits::default())), 1 << 20).unwrap()
     }
 
-    fn custom(
-        name: &str,
-        source: Option<&str>,
-        version: &str,
-        default_label: bool,
-    ) -> CustomSource {
+    fn custom(name: &str, source: Option<&str>, version: &str) -> CustomSource {
         CustomSource {
             name: name.into(),
             source: source.map(str::to_owned),
             version: version.into(),
-            default_label,
-            uid: None,
+            ..CustomSource::default()
+        }
+    }
+
+    fn pointer(scope: &str, name: &str, version: &str) -> DefaultPointer {
+        DefaultPointer {
+            target: TemplateTarget {
+                scope: scope.into(),
+                name: name.into(),
+            },
+            version: version.into(),
+            updated_by: None,
         }
     }
 
@@ -535,14 +626,14 @@ mod tests {
     #[test]
     fn keeps_the_last_good_version() {
         let registry = registry();
-        registry.apply(custom("mine", Some(VALID), "1", true));
+        registry.apply(custom("mine", Some(VALID), "1"));
+        registry.set_default(Some(pointer(PLATFORM_SCOPE, "mine", "1")));
         assert_eq!(registry.default_entry().name, "mine");
 
         registry.apply(custom(
             "mine",
             Some("schemaVersion: 1\ntitle: [broken"),
             "2",
-            true,
         ));
         let entry = registry.get("mine").unwrap();
         assert!(!entry.issues.is_empty());
@@ -558,8 +649,8 @@ mod tests {
     fn refuses_built_in_names_and_missing_keys() {
         let registry = registry();
         registry.replace(vec![
-            custom("generic", Some(VALID), "1", false),
-            custom("empty", None, "1", false),
+            custom("generic", Some(VALID), "1"),
+            custom("empty", None, "1"),
         ]);
         assert!(registry.get("generic").unwrap().builtin);
         assert!(registry.get("empty").unwrap().template().is_none());
@@ -568,7 +659,7 @@ mod tests {
     fn object(name: &str, version: &str, uid: &str) -> CustomSource {
         CustomSource {
             uid: Some(uid.into()),
-            ..custom(name, Some(VALID), version, false)
+            ..custom(name, Some(VALID), version)
         }
     }
 
@@ -604,8 +695,8 @@ mod tests {
         );
         delivery.await.unwrap();
 
-        // Dropping the label and adding it back removes the template at
-        // version 1; a delete at version 2 waits for its own removal.
+        // A removal is of the version the registry had: removing the
+        // template at version 1 says nothing of a delete at version 2.
         registry.remove("mine", Some("u1"));
         registry.apply(object("mine", "2", "u1"));
         assert!(registry.wait_for(&deleted("mine", "1"), wait).await);
@@ -663,28 +754,87 @@ mod tests {
         });
         assert!(registry.get("mine").unwrap().template().is_none());
 
-        // A deletion of an older ConfigMap leaves the current one alone.
+        // A deletion of an older object leaves the current one alone.
         registry.remove("mine", Some("u3"));
         assert!(registry.get("mine").is_some());
     }
 
     #[test]
-    fn skips_config_maps_being_deleted() {
-        let mut config_map = ConfigMap::default();
-        config_map.metadata.name = Some("mine".into());
-        assert!(CustomSource::from_config_map(&config_map).is_some());
-        config_map.metadata.deletion_timestamp =
+    fn reads_platform_templates_not_being_deleted() {
+        let mut object = crd::ReportTemplate::new(
+            "platform.mine",
+            crd::ReportTemplateSpec {
+                source: VALID.into(),
+            },
+        );
+        object.metadata.annotations = Some(
+            [(CREATED_BY.to_owned(), "alice".to_owned())]
+                .into_iter()
+                .collect(),
+        );
+        let item = CustomSource::from_object(&object).unwrap();
+        assert_eq!(item.name, "mine");
+        assert_eq!(item.created_by.as_deref(), Some("alice"));
+        assert_eq!(item.updated_by, None);
+
+        object.metadata.deletion_timestamp =
             Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
                 k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
             ));
-        assert!(CustomSource::from_config_map(&config_map).is_none());
+        assert!(CustomSource::from_object(&object).is_none());
+        object.metadata.deletion_timestamp = None;
+        for name in ["mine", "tenant.t.mine", "platform.Mine"] {
+            object.metadata.name = Some(name.into());
+            assert!(CustomSource::from_object(&object).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn follows_the_default_pointer() {
+        let registry = registry();
+        registry.apply(custom("mine", Some(VALID), "1"));
+        registry.apply(custom("broken", None, "1"));
+        let cases = [
+            (pointer(PLATFORM_SCOPE, "mine", "1"), "mine"),
+            (pointer(BUILTIN_SCOPE, "generic", "2"), "generic"),
+            // Gone, not loading, in the wrong scope or an unknown one.
+            (pointer(PLATFORM_SCOPE, "missing", "3"), "generic"),
+            (pointer(PLATFORM_SCOPE, "broken", "4"), "generic"),
+            (pointer(BUILTIN_SCOPE, "mine", "5"), "generic"),
+            (pointer(PLATFORM_SCOPE, "generic", "6"), "generic"),
+            (pointer("tenant", "mine", "7"), "generic"),
+        ];
+        for (pointer, expected) in cases {
+            registry.set_default(Some(pointer.clone()));
+            assert_eq!(registry.default_entry().name, expected, "{pointer:?}");
+        }
+        registry.set_default(Some(pointer(PLATFORM_SCOPE, "mine", "8")));
+        registry.remove("mine", None);
+        assert_eq!(registry.default_entry().name, "generic");
+        registry.apply(custom("mine", Some(VALID), "9"));
+        assert_eq!(registry.default_entry().name, "mine");
+        registry.set_default(None);
+        assert_eq!(registry.default_entry().name, "generic");
+        assert_eq!(registry.default_pointer(), None);
+    }
+
+    #[tokio::test]
+    async fn waits_for_the_default_pointer() {
+        let registry = registry();
+        let wait = Duration::from_millis(50);
+        let change = Change::Default {
+            version: "1".into(),
+        };
+        assert!(!registry.wait_for(&change, wait).await);
+        registry.set_default(Some(pointer(BUILTIN_SCOPE, "generic", "1")));
+        assert!(registry.wait_for(&change, wait).await);
     }
 
     #[test]
     fn selects_templates() {
         let registry = registry();
-        registry.apply(custom("mine", Some(VALID), "1", false));
-        registry.apply(custom("broken", None, "1", false));
+        registry.apply(custom("mine", Some(VALID), "1"));
+        registry.apply(custom("broken", None, "1"));
         for name in ["missing", "broken"] {
             assert!(matches!(
                 registry.select(Some(name)),

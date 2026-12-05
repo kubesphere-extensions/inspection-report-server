@@ -2,9 +2,9 @@
 
 > 本仓库的整体设计。Nexus Console 侧的契约与分期见其[巡检服务规格](https://github.com/kubesphere/kubesphere-nexus-console/blob/main/docs/specs/inspection-service.md)与[实施计划](https://github.com/kubesphere/kubesphere-nexus-console/blob/main/docs/plans/inspection-service.md)。
 
-状态：第一期的报告服务已实现（求值引擎、数据规范化、内置 `generic` 与随部署清单下发的 `customized` 模板、JSON Schema、PDF、ConfigMap watch、限制、报告与预览接口），已以 `APIService` 注册到 Nexus；第二期的模板写接口与默认模板接口已实现；控制台尚未改为提交记录数据，`generic` 与 `customized` 尚未用真实巡检记录核对。模板的写法见[报告模板编写指南](./templates.md)。
+状态：第一期的报告服务已实现（求值引擎、数据规范化、内置 `generic` 与随部署清单下发的 `customized` 模板、JSON Schema、PDF、模板 watch、限制、报告与预览接口），已以 `APIService` 注册到 Nexus；第二期的模板写接口与默认模板接口已实现；控制台尚未改为提交记录数据，`generic` 与 `customized` 尚未用真实巡检记录核对。模板的写法见[报告模板编写指南](./templates.md)。
 
-已拆分为报告模板服务与 PDF 渲染服务（交付第 1 步，Nexus Chart 尚未加入 PDF 渲染服务）；集群巡检的租户模板与模板改存 CRD 已确定但尚未实现，见[拆分与租户模板（规划）](#拆分与租户模板规划)。其余章节描述现状，与规划冲突处已注明；下文的「报告服务」指报告模板服务，PDF 由 PDF 渲染服务生成。术语见 [CONTEXT.md](../CONTEXT.md)。
+已拆分为报告模板服务与 PDF 渲染服务（交付第 1 步，Nexus Chart 尚未加入 PDF 渲染服务）；模板已改存 CRD，默认模板改为指针并记录创建者与修改者（交付第 2 步）；集群巡检的租户模板已确定但尚未实现，见[拆分与租户模板（规划）](#拆分与租户模板规划)。其余章节描述现状，与规划冲突处已注明；下文的「报告服务」指报告模板服务，PDF 由 PDF 渲染服务生成。术语见 [CONTEXT.md](../CONTEXT.md)。
 
 ## 背景
 
@@ -50,8 +50,9 @@ Nexus Console ──① 读取记录、巡检任务、type=json 原始结果─�
                                     inspection-report-server（报告模板服务）
                                        │ watch / 读写            │ ③ 导出：POST /pdf { name, document }
                                        ▼                         ▼
-          带 label 的 ConfigMap（自定义模板，         report-pdf（PDF 渲染服务，
-          含随部署下发的 customized）+ 镜像内置 generic     随 Nexus 部署，集群内访问）
+          ReportTemplate（平台模板，含随部署下发的      report-pdf（PDF 渲染服务，
+          customized）、ReportTemplateDefault（默认     随 Nexus 部署，集群内访问）
+          模板指针）+ 镜像内置 generic
 ```
 
 报告服务不调用 Nexus 巡检 API，只在导出时调用 PDF 渲染服务；记录数据由控制台从 Nexus 巡检 API 读取后原样提交（KubeEye 原始对象，不做转换）。报告服务的职责：
@@ -59,7 +60,7 @@ Nexus Console ──① 读取记录、巡检任务、type=json 原始结果─�
 - 把提交的记录、巡检任务与各集群的原始结果规范化为数据上下文。
 - 按模板求值，输出 `ReportDocument`。
 - 导出时把 `ReportDocument` 交给 PDF 渲染服务，由它生成 Typst 并编译 PDF（[ADR 0001](./adr/0001-split-at-the-report-document.md)）。PDF 渲染服务不可达、超时或不接受文档版本时，导出返回 503。
-- 维护模板：内置模板、ConfigMap 中的自定义模板、校验、回退与平台默认模板。
+- 维护模板：内置模板、`ReportTemplate` 中的平台模板、校验、回退与平台默认模板。
 - 资源限制。
 
 报告服务不做认证与授权，也不检查 `Authorization`：能否读取记录由控制台访问 Nexus 巡检 API 时判断，能否调用报告服务由 Nexus 入口鉴权判断。服务只以 ClusterIP 暴露，以 `APIService` 注册到 Nexus（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）后经 Nexus 转发访问。Nexus 原样转发 `/kapis/{group}/{version}/...` 路径，不剥前缀，因此接口挂在 `server.base_path` 下，默认即该前缀。
@@ -70,10 +71,12 @@ Nexus Console ──① 读取记录、巡检任务、type=json 原始结果─�
 
 ### 存储
 
-- 镜像只内置通用模板 `generic`，只读，随版本升级，保留该名称。它是兜底：漏配 ConfigMap、自定义模板从未成功加载，或本地不连接 Kubernetes 启动时，仍有模板可用。需要定制时复制为自定义模板，副本不随升级变化。
-- `customized` 依赖 cmft 规则组，只适用于部分环境，因此不编译进镜像，作为自定义模板放在 `deploy/templates/customized.yaml`，由 `deploy/kustomization.yaml` 生成同名 ConfigMap 下发。各环境可在 overlay 中删除、修改或替换它，也可按同样方式增加其他模板。
-- 自定义模板存放在报告服务所在命名空间、带 `inspection.nexus.kubesphere.io/report-template: "true"` 标签的 ConfigMap 中，模板名为 ConfigMap 名称，内容在 `data["template.yaml"]`。报告服务 watch 这些 ConfigMap，变更秒级生效。
-- 平台默认模板：带 `inspection.nexus.kubesphere.io/default-template: "true"` 标签的自定义模板；没有时使用内置 `generic`。多个模板带该标签时取名称排序第一个并在模板列表标出冲突。
+- 镜像只内置通用模板 `generic`，只读，随版本升级，保留该名称。它是兜底：没有平台模板、平台模板从未成功加载，或本地不连接 Kubernetes 启动时，仍有模板可用。需要定制时复制为平台模板，副本不随升级变化。
+- `customized` 依赖 cmft 规则组，只适用于部分环境，因此不编译进镜像，作为平台模板下发：内容在 `deploy/templates/customized.yaml`，`deploy/kustomization.yaml` 把它填入 `deploy/templates.yaml` 中的 `ReportTemplate/platform.customized`。各环境可在 overlay 中删除、修改或替换它，也可按同样方式增加其他模板。
+- 平台模板存为报告服务所在命名空间的命名空间级 CRD `ReportTemplate`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`，[ADR 0002](./adr/0002-templates-as-a-crd.md)），对象名 `platform.<模板名>`，内容在 `spec.source`。模板名为 DNS label（1 至 63 个小写字母、数字或 `-`），因此规划中的 `tenant.<tenant>.<name>` 可以无歧义地拆分。报告服务 watch 这些对象，变更秒级生效；其他前缀的对象忽略。
+- 平台默认模板由指针 `ReportTemplateDefault/platform` 指定，`spec.template` 为 `{scope: builtin | platform, name}`；没有指针，或指向的模板不存在、无法加载时使用内置 `generic`。指针不随模板删除而改变，同名模板再次创建后重新生效。
+- 新建与修改时，以 Nexus 转发的 `X-Remote-User` 记录创建者与最后修改者（注解 `inspection-report.nexus.kubesphere.io/created-by`、`updated-by`），默认模板指针记录设置者。该请求头不带签名，只能用于记录，可信的前提是只有 Nexus 能访问报告服务（见 NetworkPolicy）。
+- CRD 放在巡检 Chart 的 `crds/` 目录，Helm 只在不存在时创建、从不升级，所以 schema 保持宽松：`spec` 保留未知字段，`scope` 是字符串而非枚举，已预留 `status` 子资源。CRD 由 `crates/report-template/src/template/crd.rs` 生成到 `deploy/crds/`。
 - 交付工程师可用 Helm values 为客户提供模板；平台管理员在控制台维护（第二期）。
 
 ### 校验与回退
@@ -197,7 +200,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 | `POST /previews`                      | 同 `/contexts`，另加 `source`（模板 YAML）                | 用未保存的模板试算，返回 `ReportDocument`              | 第一期 |
 | `GET /templates`                      | -                                                         | 模板列表：名称、显示名、内置或自定义、默认、状态与错误 | 第一期 |
 | `GET /templates/{name}`               | -                                                         | 模板内容                                               | 第一期 |
-| `POST /templates`                     | `{ name, source }`                                        | 校验后新建自定义模板（ConfigMap），201；未生效时 202   | 第二期 |
+| `POST /templates`                     | `{ name, source }`                                        | 校验后新建平台模板，201；未生效时 202                  | 第二期 |
 | `PUT /templates/{name}`               | `{ source, version? }`                                    | 校验后更新，`version` 过期时 409；未生效时 202         | 第二期 |
 | `DELETE /templates/{name}`            | -                                                         | 删除自定义模板，204；未生效时 202                      | 第二期 |
 | `PUT /default-template`               | `{ name }`                                                | 设置平台默认模板，204；未生效时 202                    | 第二期 |
@@ -209,8 +212,8 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 - 导出以 `name` 作为 PDF 的文件名与报告标题，与控制台原导出一致；模板的 `title` 只是默认名称。`task.status.phase` 不是 `Succeeded` 或 `Failed` 时返回 409；没有任何集群有可用结果时同样返回 409。集群是否可用与报告的 `failedClusters` 口径一致：带非空 `error` 或没有 `result` 的集群不可用（包括平台巡检的 global 集群失败）。部分集群失败时照常导出，由控制台据 `failedClusters` 先行确认。
 - 导出的 PDF 含出错积木时，响应带 `x-report-has-errors: true`。
 - 失败时返回带 `message` 的 JSON，包括无法解析的请求体；模板不合法时另带 `issues`（位置与原因）。
-- 模板写接口：报告服务以自身服务账号写 ConfigMap，谁能调用由 Nexus 入口鉴权决定，报告服务不转发调用者身份。因此报告服务只能由 Nexus 访问：部署清单带 NetworkPolicy，只放行 `kubesphere-nexus-system` 中 `app: ks-nexus-apiserver` 的 Pod，防止其他工作负载绕过 Nexus 借用服务账号。新建的 ConfigMap 只带模板标签；更新只替换 `data["template.yaml"]`，保留其他标签，始终以读取时的资源版本作前置条件提交，防止覆盖并发的标签变更；请求带 `version` 且与读取的版本不同（包括空字符串）时直接返回 409。删除以读取时的资源版本和 UID 作前置条件。接口只操作带模板标签的 ConfigMap，正在删除（带 `deletionTimestamp`，如有 finalizer）的 ConfigMap 视为不存在，watch 与重新列举也不再加载它。内存中的模板表只由 watch 按 Kubernetes 的变更顺序更新，写接口不直接修改它：写入成功后等待 watch 送达本次写入再返回：新建、更新按资源版本（模板表当前即为该版本也算送达，无变更的保存不产生事件），删除按被删除时的资源版本——删除以它为前置条件，而移除标签再加回等其他移除发生在别的版本。因此响应之后的请求看到的是本次写入或更晚的变更，迟到的响应也不会把模板表退回旧版本、删掉重建的模板或恢复已删除的模板。watch 与重新列举按 UID 区分同名的新旧 ConfigMap：同名重建视为旧对象已删除，新对象不沿用旧对象最后可用的版本。watch 超过 5 秒仍未送达时返回 202，表示写入已保存但尚未生效。`PUT`、`DELETE` 的模板名不是合法 ConfigMap 名称时返回 404。内置模板名不可新建、更新或删除（409）；以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
-- 默认模板接口：指定的模板须在模板表中且能渲染（带标签但无法加载的模板不会被选为默认，设置它没有意义），否则返回 404。先以读取时的资源版本作前置条件，用 merge patch 给它加默认模板标签，再列出其他带该标签的模板 ConfigMap 并逐个用 merge patch 去掉该标签（只改这一个标签，不需要前置条件；期间被删除的忽略）。先加后去：中途失败时指定的模板已带标签，重试即可完成。指定 `generic` 时只去标签。同一进程内的设置串行执行，避免两次设置互相去掉对方的标签。随后等待 watch 送达每个被修改的模板的新版本，全部送达返回 204，任一超时返回 202。服务账号因此需要 ConfigMap 的 `patch` 权限。
+- 模板写接口：报告服务以自身服务账号写 `ReportTemplate`，谁能调用由 Nexus 入口鉴权决定；`X-Remote-User` 只记入注解，不用于授权。因此报告服务只能由 Nexus 访问：部署清单带 NetworkPolicy，只放行 `kubesphere-nexus-system` 中 `app: ks-nexus-apiserver` 的 Pod，防止其他工作负载绕过 Nexus 借用服务账号或冒充用户。新建时写入创建者与修改者；更新只替换 `spec.source` 并写入修改者（没有该请求头时清除修改者，而不是保留上一位的），始终以读取时的资源版本作前置条件提交，防止覆盖并发的修改；请求带 `version` 且与读取的版本不同（包括空字符串）时直接返回 409。删除以读取时的资源版本和 UID 作前置条件。正在删除（带 `deletionTimestamp`，如有 finalizer）的对象视为不存在，watch 与重新列举也不再加载它。内存中的模板表只由 watch 按 Kubernetes 的变更顺序更新，写接口不直接修改它：写入成功后等待 watch 送达本次写入再返回：新建、更新按资源版本（模板表当前即为该版本也算送达，无变更的保存不产生事件），删除按被删除时的资源版本（删除以它为前置条件）。因此响应之后的请求看到的是本次写入或更晚的变更，迟到的响应也不会把模板表退回旧版本、删掉重建的模板或恢复已删除的模板。watch 与重新列举按 UID 区分同名的新旧对象：同名重建视为旧对象已删除，新对象不沿用旧对象最后可用的版本。watch 超过 5 秒仍未送达时返回 202，表示写入已保存但尚未生效。`PUT`、`DELETE` 的模板名不合法时返回 404。内置模板名不可新建、更新或删除（409）；以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
+- 默认模板接口：指定的模板须在模板表中且能渲染（无法加载的模板设为默认也会被跳过，没有意义），否则返回 404；指定 `generic` 时指向内置模板。以 server-side apply（field manager `inspection-report-server`）创建或改写指针 `ReportTemplateDefault/platform` 的 `spec.template` 与设置者注解，一次请求完成，不改动任何模板，也不需要串行。随后等待 watch 送达指针的新版本，送达返回 204，超时返回 202。`GET /templates` 的 `defaultTemplate` 返回指针（`scope`、`name`、`updatedBy`），条目的 `default` 标出实际生效的模板。
 
 ## 模板选择
 
@@ -266,9 +269,9 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 | 求值在报告服务（Rust）而非浏览器或 BFF    | 单一求值器；支持预览与后续定时生成；BFF 只做代理、认证与元数据          |
 | 数据源改为 `type=json` 原始结果           | `customized` 视图的指标名单写死在 Go 中，无法满足 L4                    |
 | 记录数据由控制台读取后提交                | 报告服务保持独立，不依赖巡检 API；授权只在 Nexus 一处；可单独测试与复用 |
-| 自定义模板存 ConfigMap 并 watch           | kubectl/Helm 与控制台两条路径都可用；秒级生效。将由 [ADR 0002](./adr/0002-templates-as-a-crd.md) 取代 |
+| 模板存 CRD 并 watch，默认模板为指针       | kubectl/Helm 与控制台两条路径都可用；秒级生效；RBAC 只授予模板资源；租户默认可指向平台模板，见 [ADR 0002](./adr/0002-templates-as-a-crd.md) |
 | 只内置 `generic`，`customized` 随部署下发 | 环境专用的模板可按环境增删改；漏配或加载失败时仍有通用模板兜底          |
-| 模板写接口用服务自身身份写 ConfigMap      | 报告服务不处理调用者身份；授权只在 Nexus 入口一处                       |
+| 模板写接口用服务自身身份写模板对象        | 授权只在 Nexus 入口一处；调用者身份只记录，不授权                       |
 | YAML 积木 + MiniJinja 表达式              | 有成熟 Rust 实现与沙箱；运维熟悉 Jinja；避免整份 Typst 模板的双重语义   |
 | `ReportDocument` 以 JSON Schema 为契约    | Rust 生成、TypeScript 消费，类型可校对                                  |
 | 一次性切换，不并存                        | 后端未交付，现有前端实现没有真实用户                                    |
@@ -310,5 +313,5 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 ### 交付
 
 1. 拆出 PDF 渲染服务，对外行为不变（本仓库已完成；清单见 `deploy/report-pdf/`）；Nexus Chart 加入 PDF 渲染服务（未完成）。
-2. 模板存储改为 CRD，默认模板改为指针，记录创建者与修改者。
+2. 模板存储改为 CRD，默认模板改为指针，记录创建者与修改者（本仓库已完成；Chart 的 `crds/` 与以 `lookup` 创建 `customized` 随第 3 步拆分 Chart 时完成）。
 3. 租户路由、租户模板与 `{scope, name}` 引用；services-museum 拆出 `platform-inspection` 与 `cluster-inspection` 两个 Chart。
