@@ -1,0 +1,48 @@
+# Generated from crates/report-template/src/template/crd.rs by
+# `UPDATE_SCHEMAS=1 cargo test crds_are_current`; do not edit.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: reporttemplates.inspection-report.nexus.kubesphere.io
+spec:
+  group: inspection-report.nexus.kubesphere.io
+  names:
+    kind: ReportTemplate
+    plural: reporttemplates
+    singular: reporttemplate
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: 'A report template. The object name gives its scope and name: platform.<name> is the platform template <name>.'
+        properties:
+          spec:
+            description: |-
+              A report template. The object name gives its scope and name:
+              `platform.<name>` is the platform template `<name>`.
+            properties:
+              source:
+                description: |-
+                  The template, as YAML. The template service checks it when it loads
+                  the object and keeps the last version that loaded.
+                type: string
+            required:
+            - source
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+          status:
+            description: |-
+              Reserved: the CRD cannot change once installed, so the status
+              subresource is declared before anything reports a status.
+            nullable: true
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+        required:
+        - spec
+        title: ReportTemplate
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

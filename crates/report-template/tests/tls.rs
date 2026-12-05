@@ -1,4 +1,4 @@
-//! The Kubernetes client that watches template ConfigMaps speaks TLS, and
+//! The Kubernetes client that watches template objects speaks TLS, and
 //! rustls panics at the first connection setup unless exactly one crypto
 //! provider is compiled in. Dependency feature changes can drop it silently.
 

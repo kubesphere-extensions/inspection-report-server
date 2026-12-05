@@ -1,7 +1,7 @@
-# The server reads report template ConfigMaps in its own namespace and
-# writes them for the template and default template endpoints. RBAC cannot select by label; the
-# server only changes ConfigMaps that carry the report template label, and
-# networkpolicy.yaml keeps every caller but Nexus from borrowing this account.
+# The server reads the report templates and the default template pointer
+# in its own namespace, and writes them for the template and default
+# template endpoints. networkpolicy.yaml keeps every caller but Nexus from
+# borrowing this account.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -14,8 +14,8 @@ metadata:
   name: inspection-report-server
   namespace: service-inspection
 rules:
-  - apiGroups: [""]
-    resources: ["configmaps"]
+  - apiGroups: ["inspection-report.nexus.kubesphere.io"]
+    resources: ["reporttemplates", "reporttemplatedefaults"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

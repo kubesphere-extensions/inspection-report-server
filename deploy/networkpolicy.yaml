@@ -1,5 +1,5 @@
 # The server authorizes nothing itself: Nexus authenticates and authorizes
-# every request it forwards, and the template endpoints write ConfigMaps
+# every request it forwards, and the template endpoints write templates
 # with the server's own service account. Only Nexus may reach the API, so
 # no other workload can call it directly and borrow that account.
 #

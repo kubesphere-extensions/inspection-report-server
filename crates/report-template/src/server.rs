@@ -2,14 +2,15 @@
 //! inspection record from the Nexus inspection API and submits it here; the
 //! server reads no inspection data itself and authorizes nothing, as Nexus
 //! authenticates and authorizes every request it forwards. Custom templates
-//! are written to the template store with the server's own identity.
+//! are written to the template store with the server's own identity and
+//! record the user Nexus names as their creator and last editor.
 
 use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State},
+    http::{HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -28,9 +29,11 @@ use crate::{
     pdf::PdfClient,
     record::RecordInput,
     template::{
-        FALLBACK_TEMPLATE, ReportTemplate, is_builtin_name,
+        FALLBACK_TEMPLATE, ReportTemplate,
+        crd::{BUILTIN_SCOPE, PLATFORM_SCOPE, TemplateTarget, is_valid_name},
+        is_builtin_name,
         registry::{Change, CustomSource, Registry, Selection, TemplateEntry},
-        store::{TemplateStore, is_valid_name},
+        store::TemplateStore,
     },
 };
 
@@ -88,6 +91,31 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
                 message: rejection.body_text(),
             })
     }
+}
+
+/// The user Nexus names in `X-Remote-User`, if any. Nexus sets it on every
+/// request it forwards and the NetworkPolicy admits no one else, so the
+/// server takes it as given; it only records who changed a template.
+pub struct RemoteUser(pub Option<String>);
+
+impl<S: Send + Sync> FromRequestParts<S> for RemoteUser {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .headers
+                .get("x-remote-user")
+                .and_then(|value| remote_user(value.as_bytes())),
+        ))
+    }
+}
+
+/// A user name as sent: UTF-8, since names need not be ASCII, without
+/// surrounding whitespace, and with no control characters.
+fn remote_user(value: &[u8]) -> Option<String> {
+    let user = std::str::from_utf8(value).ok()?.trim();
+    (!user.is_empty() && !user.chars().any(char::is_control)).then(|| user.to_owned())
 }
 
 async fn ready(State(state): State<Shared>) -> impl IntoResponse {
@@ -151,8 +179,8 @@ pub struct PreviewBody {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateTemplateBody {
-    /// Template name, which names its ConfigMap: lowercase letters, digits,
-    /// `-` and `.`, at most 253 characters. Built-in names are taken.
+    /// Template name: 1 to 63 lowercase letters, digits and `-`, starting
+    /// and ending with a letter or digit. Built-in names are taken.
     pub name: String,
     /// The template, as YAML.
     pub source: String,
@@ -174,9 +202,8 @@ pub struct UpdateTemplateBody {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DefaultTemplateBody {
-    /// The template reports use when they name none: a custom template that
-    /// loads, or the built-in `generic`, which takes the default label off
-    /// every custom template.
+    /// The template reports use when they name none: a platform template
+    /// that loads, or the built-in `generic`.
     pub name: String,
 }
 
@@ -364,8 +391,11 @@ pub struct TemplateSummary {
     pub builtin: bool,
     /// Whether reports without a chosen template use it.
     pub default: bool,
-    pub default_label: bool,
     pub version: String,
+    /// Who created the template and who last changed it, as Nexus named
+    /// them; null for built-ins and templates written without Nexus.
+    pub created_by: Option<String>,
+    pub updated_by: Option<String>,
     /// `ready`, `stale` (the last read failed; an older version renders)
     /// or `failed` (no version loads).
     pub status: &'static str,
@@ -394,8 +424,9 @@ fn summary(entry: &TemplateEntry, default: &str) -> TemplateSummary {
         description: template.map(|t| t.description.clone()).unwrap_or_default(),
         builtin: entry.builtin,
         default: entry.name == default,
-        default_label: entry.default_label,
         version: entry.version.clone(),
+        created_by: entry.created_by.clone(),
+        updated_by: entry.updated_by.clone(),
         status,
         issues: entry.issues.clone(),
     }
@@ -405,13 +436,24 @@ fn summary(entry: &TemplateEntry, default: &str) -> TemplateSummary {
 #[serde(rename_all = "camelCase")]
 pub struct TemplateList {
     pub items: Vec<TemplateSummary>,
-    /// More than one template carries the default label; the first by name wins.
-    pub default_conflict: Vec<String>,
+    /// The template set as the platform default, null when none is. Reports
+    /// use `generic` instead while it is gone or does not load; the item
+    /// marked `default` is the one in effect.
+    pub default_template: Option<DefaultTemplate>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefaultTemplate {
+    /// `builtin` or `platform`.
+    pub scope: String,
+    pub name: String,
+    /// Who set it, as Nexus named them.
+    pub updated_by: Option<String>,
 }
 
 async fn list_templates(State(state): State<Shared>) -> Json<TemplateList> {
     let default = state.registry.default_entry().name;
-    let labeled = state.registry.default_labels();
     Json(TemplateList {
         items: state
             .registry
@@ -419,11 +461,14 @@ async fn list_templates(State(state): State<Shared>) -> Json<TemplateList> {
             .iter()
             .map(|entry| summary(entry, &default))
             .collect(),
-        default_conflict: if labeled.len() > 1 {
-            labeled
-        } else {
-            Vec::new()
-        },
+        default_template: state
+            .registry
+            .default_pointer()
+            .map(|pointer| DefaultTemplate {
+                scope: pointer.target.scope,
+                name: pointer.target.name,
+                updated_by: pointer.updated_by,
+            }),
     })
 }
 
@@ -452,8 +497,7 @@ fn store(state: &AppState) -> Result<&dyn TemplateStore> {
     state.store.as_deref().ok_or(Error::NoTemplateStore)
 }
 
-/// Refuses writes to built-in templates; no template has a name that
-/// cannot name a ConfigMap.
+/// Refuses writes to built-in templates; no template has an invalid name.
 fn writable(name: &str) -> Result<()> {
     if !is_valid_name(name) {
         return Err(Error::TemplateNotFound {
@@ -471,13 +515,14 @@ fn writable(name: &str) -> Result<()> {
 /// Checks and stores a new template, which renders as soon as this returns.
 async fn create_template(
     State(state): State<Shared>,
+    RemoteUser(user): RemoteUser,
     JsonBody(body): JsonBody<CreateTemplateBody>,
 ) -> Result<(StatusCode, Json<TemplateDetail>)> {
     let store = store(&state)?;
     let CreateTemplateBody { name, source } = body;
     if !is_valid_name(&name) {
         return Err(Error::bad_request(format!(
-            "invalid template name {name:?}: use 1 to 253 lowercase letters, digits, '-' or '.', \
+            "invalid template name {name:?}: use 1 to 63 lowercase letters, digits or '-', \
              starting and ending with a letter or digit"
         )));
     }
@@ -485,7 +530,7 @@ async fn create_template(
         return Err(Error::TemplateExists { name });
     }
     compile(&state, &source)?;
-    let stored = store.create(name, source).await?;
+    let stored = store.create(name, source, user).await?;
     Ok(written(&state, stored, StatusCode::CREATED).await)
 }
 
@@ -532,21 +577,22 @@ async fn written(
     (status, Json(detail))
 }
 
-/// Checks and stores a new version of a custom template; its labels, such
-/// as the default label, stay.
+/// Checks and stores a new version of a custom template.
 async fn update_template(
     State(state): State<Shared>,
     Path(name): Path<String>,
+    RemoteUser(user): RemoteUser,
     JsonBody(body): JsonBody<UpdateTemplateBody>,
 ) -> Result<(StatusCode, Json<TemplateDetail>)> {
     let store = store(&state)?;
     writable(&name)?;
     compile(&state, &body.source)?;
-    let stored = store.update(name, body.source, body.version).await?;
+    let stored = store.update(name, body.source, body.version, user).await?;
     Ok(written(&state, stored, StatusCode::OK).await)
 }
 
-/// Deletes a custom template. Reports that name it fail with 404 after.
+/// Deletes a custom template. Reports that name it fail with 404 after; if
+/// it was the platform default, reports that name none use `generic`.
 async fn delete_template(
     State(state): State<Shared>,
     Path(name): Path<String>,
@@ -558,22 +604,23 @@ async fn delete_template(
     Ok(delivered(&state, change, StatusCode::NO_CONTENT).await)
 }
 
-/// Makes a template the platform default: the only custom template with
-/// the default label, or, for the built-in fallback, none. Reports that
-/// name no template use it as soon as this returns.
+/// Points the platform default at a template: a platform template that
+/// loads, or the built-in fallback. Reports that name no template use it
+/// as soon as this returns.
 async fn set_default_template(
     State(state): State<Shared>,
+    RemoteUser(user): RemoteUser,
     JsonBody(body): JsonBody<DefaultTemplateBody>,
 ) -> Result<StatusCode> {
     let store = store(&state)?;
     let DefaultTemplateBody { name } = body;
-    let name = if name == FALLBACK_TEMPLATE {
-        None
+    let scope = if name == FALLBACK_TEMPLATE {
+        BUILTIN_SCOPE
     } else if is_builtin_name(&name) {
         return Err(Error::TemplateReadOnly { name });
     } else {
-        // A labeled template that does not load is passed over, so it
-        // could not become the default.
+        // A template that does not load is passed over, so it could not
+        // become the default.
         if !state
             .registry
             .get(&name)
@@ -581,24 +628,28 @@ async fn set_default_template(
         {
             return Err(Error::TemplateNotFound { name });
         }
-        Some(name)
+        PLATFORM_SCOPE
     };
-    for item in store.set_default(name).await? {
-        let change = Change::Stored {
-            name: item.name,
-            version: item.version,
-        };
-        // One change the watch is late with is enough to tell.
-        if delivered(&state, change, StatusCode::NO_CONTENT).await == StatusCode::ACCEPTED {
-            return Ok(StatusCode::ACCEPTED);
-        }
-    }
-    Ok(StatusCode::NO_CONTENT)
+    let target = TemplateTarget {
+        scope: scope.to_owned(),
+        name,
+    };
+    let version = store.set_default(target, user).await?;
+    Ok(delivered(&state, Change::Default { version }, StatusCode::NO_CONTENT).await)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_remote_users() {
+        assert_eq!(remote_user(b" alice ").as_deref(), Some("alice"));
+        assert_eq!(remote_user("张三".as_bytes()).as_deref(), Some("张三"));
+        for value in [&b""[..], b"  ", b"a\x7fb", b"\xff"] {
+            assert_eq!(remote_user(value), None, "{value:?}");
+        }
+    }
 
     #[test]
     fn names_attachments() {

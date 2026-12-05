@@ -1,0 +1,10 @@
+# Platform templates shipped with the server, one ReportTemplate each, named
+# platform.<template>. kustomization.yaml copies each source in from
+# templates/<template>.yaml, which stays the file to edit.
+apiVersion: inspection-report.nexus.kubesphere.io/v1alpha1
+kind: ReportTemplate
+metadata:
+  name: platform.customized
+  namespace: service-inspection
+spec:
+  source: ""

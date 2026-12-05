@@ -1,15 +1,12 @@
-# A custom report template. The ConfigMap lives in the namespace the report
-# server watches; its name is the template name.
-apiVersion: v1
-kind: ConfigMap
+# A platform report template, in the namespace of the template service.
+# The object name is platform.<template name>; the name takes 1 to 63
+# lowercase letters, digits and '-'.
+apiVersion: inspection-report.nexus.kubesphere.io/v1alpha1
+kind: ReportTemplate
 metadata:
-  name: node-load
-  labels:
-    inspection.nexus.kubesphere.io/report-template: "true"
-    # Uncomment to make it the platform default.
-    # inspection.nexus.kubesphere.io/default-template: "true"
-data:
-  template.yaml: |
+  name: platform.node-load
+spec:
+  source: |
     schemaVersion: 1
     displayName: { zh: 节点负载报告, en: Node load report }
     defaultLanguage: zh
@@ -33,3 +30,11 @@ data:
             columns:
               - { title: "{{ t('node') }}", value: "{{ row.labels.node }}" }
               - { title: "{{ t('value') }}", value: "{{ row.value | fixed }}", alert: "row.value > 10" }
+# To make it the platform default, also apply:
+#
+# apiVersion: inspection-report.nexus.kubesphere.io/v1alpha1
+# kind: ReportTemplateDefault
+# metadata:
+#   name: platform
+# spec:
+#   template: { scope: platform, name: node-load }

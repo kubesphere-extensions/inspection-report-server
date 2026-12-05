@@ -70,7 +70,7 @@ fn host_result() -> Value {
     })
 }
 
-/// Templates deployed as ConfigMaps rather than compiled in.
+/// Templates deployed as platform templates rather than compiled in.
 const DEPLOYED_TEMPLATES: [(&str, &str); 1] = [(
     "customized",
     include_str!("../../../deploy/templates/customized.yaml"),
@@ -312,10 +312,13 @@ fn generic_lists_issues_by_type() {
 
 #[test]
 fn the_example_template_loads_and_renders() {
-    let config_map: k8s_openapi::api::core::v1::ConfigMap =
-        serde_yaml::from_str(include_str!("../../../examples/template-configmap.yaml")).unwrap();
-    let source = &config_map.data.unwrap()["template.yaml"];
-    let template = parse(source, 1 << 20).unwrap();
+    let object: report_template::template::crd::ReportTemplate =
+        serde_yaml::from_str(include_str!("../../../examples/report-template.yaml")).unwrap();
+    assert_eq!(
+        report_template::template::crd::platform_name(object.metadata.name.as_deref().unwrap()),
+        Some("node-load")
+    );
+    let template = parse(&object.spec.source, 1 << 20).unwrap();
     let engine = Engine::new(Limits::default());
     assert!(
         engine.validate(&template).is_empty(),

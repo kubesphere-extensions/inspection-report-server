@@ -4,7 +4,7 @@
   "description": "Body of `POST /templates`.",
   "properties": {
     "name": {
-      "description": "Template name, which names its ConfigMap: lowercase letters, digits,\n`-` and `.`, at most 253 characters. Built-in names are taken.",
+      "description": "Template name: 1 to 63 lowercase letters, digits and `-`, starting\nand ending with a letter or digit. Built-in names are taken.",
       "type": "string"
     },
     "source": {

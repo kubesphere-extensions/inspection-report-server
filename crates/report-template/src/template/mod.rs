@@ -3,6 +3,7 @@
 //! (`schemas/report-template.schema.json`) is the contract with template
 //! authors.
 
+pub mod crd;
 pub mod registry;
 pub mod store;
 
@@ -16,9 +17,10 @@ use crate::error::TemplateIssue;
 /// Version of the template format. Bump it on breaking changes.
 pub const TEMPLATE_VERSION: u32 = 1;
 
-/// Template names that the server ships and that ConfigMaps cannot take.
-/// Only the general fallback is compiled in; report-specific templates,
-/// such as `customized`, are deployed as ConfigMaps from `deploy/templates/`.
+/// Template names that the server ships and that platform templates cannot
+/// take. Only the general fallback is compiled in; report-specific
+/// templates, such as `customized`, are deployed as platform templates from
+/// `deploy/templates/`.
 pub const BUILTIN_TEMPLATES: [(&str, &str); 1] =
     [("generic", include_str!("builtin/generic.yaml"))];
 

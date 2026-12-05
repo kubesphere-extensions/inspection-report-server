@@ -83,12 +83,13 @@ impl ServerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TemplatesConfig {
-    /// Watch labeled ConfigMaps for custom templates.
+    /// Watch `ReportTemplate` objects for custom templates and the
+    /// `ReportTemplateDefault` pointer for the platform default.
     pub watch: bool,
-    /// Namespace of the ConfigMaps; the client's default namespace when unset.
+    /// Namespace of the objects; the client's default namespace when unset.
     pub namespace: Option<String>,
-    /// For local development: read custom templates once from `*.yaml`
-    /// files here, named by file stem, instead of watching ConfigMaps.
+    /// For local development: read platform templates once from `*.yaml`
+    /// files here, named by file stem, instead of watching objects.
     pub dir: Option<PathBuf>,
     pub max_bytes: usize,
 }

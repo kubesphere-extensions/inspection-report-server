@@ -4,7 +4,7 @@
   "description": "Body of `PUT /default-template`.",
   "properties": {
     "name": {
-      "description": "The template reports use when they name none: a custom template that\nloads, or the built-in `generic`, which takes the default label off\nevery custom template.",
+      "description": "The template reports use when they name none: a platform template\nthat loads, or the built-in `generic`.",
       "type": "string"
     }
   },

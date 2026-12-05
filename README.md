@@ -66,7 +66,7 @@ APP_TEMPLATES__DIR=./deploy/templates APP_PDF__URL=http://127.0.0.1:8081 cargo r
 
 `template` 未指定时使用平台默认模板，指定的模板不存在时返回 404。请求体默认不超过 32 MiB（`server.max_body_bytes`）。
 
-模板写接口把模板写入带模板标签的 ConfigMap，返回 201、200、204 时已生效；报告服务的 watch 5 秒内未同步到本次写入时返回 202：写入已保存但尚未生效，随后的报告请求可能仍使用旧模板（或对新建的模板返回 404），同步后生效。内置模板不可修改或删除（409），模板不合法时返回 400 与 `issues`。`PUT /default-template` 把默认模板标签移到指定模板上，其他模板去掉该标签；指定 `generic` 时去掉所有该标签，回退到内置模板；指定的模板不存在或无法加载时返回 404。以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
+模板写接口把平台模板写为 `ReportTemplate` 对象（名为 `platform.<模板名>`），返回 201、200、204 时已生效；报告服务的 watch 5 秒内未同步到本次写入时返回 202：写入已保存但尚未生效，随后的报告请求可能仍使用旧模板（或对新建的模板返回 404），同步后生效。模板名为 1 至 63 个小写字母、数字或 `-`。内置模板不可修改或删除（409），模板不合法时返回 400 与 `issues`。新建与修改以 Nexus 转发的 `X-Remote-User` 记录创建者与最后修改者，模板列表与详情返回 `createdBy`、`updatedBy`。`PUT /default-template` 把默认模板指针 `ReportTemplateDefault/platform` 指向指定模板，指定 `generic` 时指向内置模板；指定的模板不存在或无法加载时返回 404。指针指向的模板被删除或无法加载时，报告回退到 `generic`；`GET /templates` 的 `defaultTemplate` 返回指针本身，条目的 `default` 标出实际生效的模板。以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
 
 PDF 渲染服务只在集群内暴露，不注册 `APIService`：`POST /pdf` 接收 `{ name, document }`（[schemas/pdf-request.schema.json](schemas/pdf-request.schema.json)），返回 PDF；失败时返回 `{ code, message }`（[schemas/pdf-error.schema.json](schemas/pdf-error.schema.json)）。它先检查 `document.schemaVersion`，不认识的版本返回 422 与 `unsupportedVersion`，报告模板服务据此返回 503；纸张与 logo 按保存模板时的规则再检查一遍。同时编译的 PDF 数受 `render.max_concurrent` 限制，其余请求排队，报告模板服务最多等待 `pdf.timeout_seconds`（默认 60 秒）。
 
@@ -78,17 +78,27 @@ PDF 渲染服务只在集群内暴露，不注册 `APIService`：`POST /pdf` 接
 
 | 文件                              | 内容                                                                                                                                                                                      |
 | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rbac.yaml`                       | ServiceAccount 与 Role，读写本命名空间的 ConfigMap（自定义模板）                                                                                                                          |
+| `crds/`                           | CRD `ReportTemplate`（报告模板）与 `ReportTemplateDefault`（默认模板指针），由 `crates/report-template/src/template/crd.rs` 生成，勿手改                                                    |
+| `rbac.yaml`                       | ServiceAccount 与 Role，读写本命名空间的 `reporttemplates` 与 `reporttemplatedefaults`                                                                                                    |
 | `service.yaml`、`deployment.yaml` | ClusterIP Service 与 Deployment；Pod 带 `report.nexus.kubesphere.io/pdf-client: "true"` 标签，以通过 PDF 渲染服务的 NetworkPolicy                                                          |
 | `networkpolicy.yaml`              | 只允许 Nexus（`kubesphere-nexus-system` 命名空间中 `app: ks-nexus-apiserver` 的 Pod）访问 8080 端口                                                                                       |
 | `apiservice.yaml`                 | 注册到 Nexus 的 `APIService`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）                                                                                         |
-| `templates/`                      | 随部署下发的报告模板（目前是 `customized`），`kustomization.yaml` 为每份生成同名、带模板标签的 ConfigMap，各环境可在 overlay 中删除或替换，见[模板编写指南](docs/templates.md#随部署下发) |
+| `templates.yaml`、`templates/`    | 随部署下发的平台模板（目前是 `customized`）：`templates.yaml` 是 `ReportTemplate` 对象，`kustomization.yaml` 把 `templates/` 中同名文件的内容填入其 `spec.source`，各环境可在 overlay 中删除或替换，见[模板编写指南](docs/templates.md#随部署下发) |
 | `entry.yaml`                      | 入口 `GlobalRole` 与 `GlobalRoleBinding`：所有已登录用户（`system:authenticated`）可调用 `POST /reports`、`POST /reports/export`，以及 `GET /templates`、`GET /templates/{name}`          |
 
 镜像 tag 在 `kustomization.yaml` 的 `images` 中修改，默认 `main`。
 
+CRD 须先于使用它的对象建立，所以先单独 apply CRD：
+
+```bash
+kubectl apply -f deploy/crds/
+```
+
 ```bash
 kubectl apply -k deploy/
+```
+
+```bash
 kubectl -n service-inspection rollout status deploy/inspection-report-server
 ```
 
@@ -114,7 +124,8 @@ kubectl apply -k deploy/report-pdf/
 ## 部署要点
 
 - 服务只以 ClusterIP 暴露，经 Nexus 转发访问。服务只提供 HTTP，而 `APIService` 的 `spec.service` 固定使用 HTTPS，所以用 `spec.url` 指向 `http://<service>.<namespace>.svc:8080`；改命名空间时要同步修改 `apiservice.yaml`。
-- 服务不访问 Nexus 巡检 API，不需要配置其地址。服务账号在模板所在命名空间 `get`、`list`、`watch` ConfigMap，并以自身身份 `create`、`update`、`patch`、`delete` ConfigMap 来执行模板写接口与默认模板接口；Kubernetes RBAC 不能按标签授权，服务只改动带模板标签的 ConfigMap。谁能调用写接口由 Nexus 入口鉴权决定。
+- 服务不访问 Nexus 巡检 API，不需要配置其地址。服务账号在模板所在命名空间 `get`、`list`、`watch` `reporttemplates` 与 `reporttemplatedefaults`，并以自身身份写入它们来执行模板写接口与默认模板接口，不再需要 ConfigMap 权限。谁能调用写接口由 Nexus 入口鉴权决定；`X-Remote-User` 只用于记录创建者与修改者。
+- CRD 是集群级对象。巡检 Chart 把它放在 `crds/` 目录：Helm 只在不存在时创建，不升级也不删除，所以 CRD 的 schema 保持宽松（保留未知字段），模板内容由报告模板服务校验，见 [ADR 0002](docs/adr/0002-templates-as-a-crd.md)。
 - 服务本身不鉴权，必须只让 Nexus 访问：`networkpolicy.yaml` 拒绝其他来源的入站流量，否则集群内任意工作负载都能绕过 Nexus 直接调用写接口，借用服务账号修改或删除模板。集群的 CNI 须支持 NetworkPolicy（如 Calico）；Nexus 的命名空间或 Pod 标签不同时要同步修改。kubelet 探针来自本节点，不受影响。
 - 镜像 `hub.kubesphere.com.cn/kubesphere/inspection-report-server`（报告模板服务）与 `hub.kubesphere.com.cn/kubesphere/report-pdf`（PDF 渲染服务）由同一个 [Dockerfile](Dockerfile) 构建，支持 amd64 与 arm64；推送 main 时发布 `main`、`sha-<short>`，推送 `v*` tag 时发布 `<version>`、`<major>.<minor>`、`latest`。
 - 默认镜像基于 `gcr.io/distroless/cc-debian13:nonroot`，没有 shell；排查问题时改用同版本加 `-debug` 后缀的镜像（如 `1.2.3-debug`），基于 `debian:trixie-slim`，二进制（与字体）相同。都以 UID 65532 运行。
