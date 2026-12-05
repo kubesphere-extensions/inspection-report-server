@@ -120,7 +120,7 @@ impl CrdStore {
     }
 
     /// The owner reference of `scope`'s objects: its tenant, which must
-    /// exist; none for the platform.
+    /// exist and not be being deleted; none for the platform.
     async fn owner(&self, scope: &Scope) -> Result<Option<OwnerReference>> {
         let Some(tenant) = scope.tenant() else {
             return Ok(None);
@@ -129,10 +129,22 @@ impl CrdStore {
             self.tenants.get_opt(tenant).await.map_err(|error| {
                 Error::internal(format!("cannot read tenant {tenant}: {error}"))
             })?;
-        let object = object.ok_or_else(|| Error::TenantNotFound {
-            tenant: tenant.to_owned(),
-        })?;
+        let object = object
+            .filter(|object| object.metadata.deletion_timestamp.is_none())
+            .ok_or_else(|| Error::TenantNotFound {
+                tenant: tenant.to_owned(),
+            })?;
         Ok(Some(owner_reference(tenant, object.metadata.uid)?))
+    }
+}
+
+/// Name of the default pointer of `owner`.
+fn default_object(owner: &Scope) -> Result<String> {
+    match owner {
+        Scope::Builtin => Err(Error::internal("built-in templates have no default")),
+        Scope::Platform | Scope::Tenant(_) => owner.default_object().ok_or_else(|| {
+            Error::bad_request("the tenant name is too long for a default template")
+        }),
     }
 }
 
@@ -302,9 +314,7 @@ impl TemplateStore for CrdStore {
         actor: Option<String>,
     ) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            let object = owner
-                .default_object()
-                .ok_or_else(|| Error::internal("built-in templates have no default"))?;
+            let object = default_object(&owner)?;
             let reference = self.owner(&owner).await?;
             // Apply creates or changes the pointer in one request.
             let patch = default_apply(&object, reference.as_ref(), &target, actor.as_deref());
@@ -322,15 +332,17 @@ impl TemplateStore for CrdStore {
 
     fn remove_default(&self, owner: Scope) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move {
-            let object = owner
-                .default_object()
-                .ok_or_else(|| Error::internal("built-in templates have no default"))?;
+            let object = default_object(&owner)?;
             let failed = |error: kube::Error| {
                 Error::internal(format!(
                     "cannot remove the default report template: {error}"
                 ))
             };
-            let Some(pointer) = self.defaults.get_opt(&object).await.map_err(failed)? else {
+            // One being deleted is gone already, as the watch sees it.
+            let pointer = self.defaults.get_opt(&object).await.map_err(failed)?;
+            let Some(pointer) =
+                pointer.filter(|pointer| pointer.metadata.deletion_timestamp.is_none())
+            else {
                 return Ok(None);
             };
             // Delete the pointer read, so the version answers for it.

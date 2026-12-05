@@ -170,7 +170,11 @@ impl MemoryStore {
         match event {
             Event::Apply(item) => registry.apply(item),
             Event::Delete(scope, name, uid) => registry.remove(&scope, &name, Some(&uid)),
-            Event::Default(owner, pointer) => registry.set_default(&owner, pointer),
+            Event::Default(owner, Some(pointer)) => {
+                assert_eq!(owner, pointer.owner);
+                registry.set_default(pointer)
+            }
+            Event::Default(owner, None) => registry.remove_default(&owner, None),
         }
     }
 
@@ -329,6 +333,7 @@ impl TemplateStore for MemoryStore {
                     target,
                     version: self.version(),
                     updated_by: actor,
+                    uid: None,
                 };
                 (pointer.clone(), defaults.insert(owner.clone(), pointer))
             };
@@ -1517,6 +1522,15 @@ async fn tenant_routes_take_only_the_tenants_records() {
         assert_eq!(status, StatusCode::OK, "{path}");
     }
 
+    // Refused before anything else, even a bad name.
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        &tenant_api("t1", "/reports/export"),
+        Some(with(tenant_record("t2"), json!({ "name": " " }))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     // Refused before anything is said about the record.
     unlabelled["task"]["status"]["phase"] = json!("Running");
     let (status, _, _) = call(

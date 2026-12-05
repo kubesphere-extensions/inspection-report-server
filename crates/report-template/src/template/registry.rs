@@ -154,6 +154,9 @@ pub struct DefaultPointer {
     pub target: TemplateTarget,
     pub version: String,
     pub updated_by: Option<String>,
+    /// The object's UID, which tells a pointer deleted and created again
+    /// apart from the one before.
+    pub uid: Option<String>,
 }
 
 impl DefaultPointer {
@@ -168,6 +171,7 @@ impl DefaultPointer {
             target: object.spec.template.clone(),
             version: object.metadata.resource_version.clone().unwrap_or_default(),
             updated_by: annotation(&object.metadata, UPDATED_BY),
+            uid: object.metadata.uid.clone(),
         })
     }
 }
@@ -487,26 +491,43 @@ impl Registry {
         self.took_in(removed.into_iter().chain(items.iter().map(stored)));
     }
 
-    /// Takes in a default pointer of `owner`, or its removal.
-    pub fn set_default(&self, owner: &Scope, pointer: Option<DefaultPointer>) {
+    /// Takes in a default pointer. One that replaces another object of the
+    /// same name, deleted while the watch was away, removes that one too.
+    pub fn set_default(&self, pointer: DefaultPointer) {
+        let mut changes = Vec::new();
+        self.defaults.rcu(|defaults| {
+            let mut defaults = BTreeMap::clone(defaults);
+            let previous = defaults.insert(pointer.owner.clone(), pointer.clone());
+            changes = previous
+                .filter(|previous| !same_pointer(previous, &pointer))
+                .map(|previous| removed_default(&previous))
+                .into_iter()
+                .chain([Change::Default {
+                    owner: pointer.owner.clone(),
+                    version: pointer.version.clone(),
+                }])
+                .collect();
+            defaults
+        });
+        self.took_in(changes);
+    }
+
+    /// Takes in the removal of the default pointer of `owner` whose object
+    /// has `uid`, if known; a newer object of the same name stays.
+    pub fn remove_default(&self, owner: &Scope, uid: Option<&str>) {
         let mut change = None;
         self.defaults.rcu(|defaults| {
             let mut defaults = BTreeMap::clone(defaults);
-            change = match &pointer {
-                Some(pointer) => {
-                    defaults.insert(owner.clone(), pointer.clone());
-                    Some(Change::Default {
-                        owner: owner.clone(),
-                        version: pointer.version.clone(),
-                    })
-                }
-                None => defaults
-                    .remove(owner)
-                    .map(|removed| Change::DefaultRemoved {
-                        owner: owner.clone(),
-                        version: removed.version,
-                    }),
-            };
+            change = defaults
+                .get(owner)
+                .filter(|current| match (current.uid.as_deref(), uid) {
+                    (Some(current), Some(uid)) => current == uid,
+                    _ => true,
+                })
+                .map(removed_default);
+            if change.is_some() {
+                defaults.remove(owner);
+            }
             defaults
         });
         self.took_in(change);
@@ -519,13 +540,15 @@ impl Registry {
             .map(|pointer| (pointer.owner.clone(), pointer))
             .collect();
         let previous = self.defaults.swap(Arc::new(listed.clone()));
+        // Gone, or deleted and created again while the watch was away.
         let removed = previous
             .iter()
-            .filter(|(owner, _)| !listed.contains_key(*owner))
-            .map(|(owner, pointer)| Change::DefaultRemoved {
-                owner: owner.clone(),
-                version: pointer.version.clone(),
-            });
+            .filter(|(owner, pointer)| {
+                listed
+                    .get(*owner)
+                    .is_none_or(|listed| !same_pointer(pointer, listed))
+            })
+            .map(|(_, pointer)| removed_default(pointer));
         let stored = listed.iter().map(|(owner, pointer)| Change::Default {
             owner: owner.clone(),
             version: pointer.version.clone(),
@@ -542,12 +565,7 @@ impl Registry {
     /// it exists and loads. Only a tenant's pointer names tenant templates,
     /// its own.
     fn target_entry(&self, target: &TemplateTarget, owner: &Scope) -> Option<TemplateEntry> {
-        let kind = match target.scope.as_str() {
-            "builtin" => TemplateScope::Builtin,
-            "platform" => TemplateScope::Platform,
-            "tenant" => TemplateScope::Tenant,
-            _ => return None,
-        };
+        let kind = TemplateScope::parse(&target.scope)?;
         let scope = Scope::of(kind, owner.tenant())?;
         self.get(&scope, &target.name)
             .filter(|entry| entry.template().is_some())
@@ -595,6 +613,22 @@ impl Registry {
     }
 }
 
+/// Whether two pointers of one owner are one object, as far as their UIDs
+/// tell.
+fn same_pointer(a: &DefaultPointer, b: &DefaultPointer) -> bool {
+    match (a.uid.as_deref(), b.uid.as_deref()) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+fn removed_default(pointer: &DefaultPointer) -> Change {
+    Change::DefaultRemoved {
+        owner: pointer.owner.clone(),
+        version: pointer.version.clone(),
+    }
+}
+
 /// Whether a custom entry and a listed template are one object, as far as
 /// their UIDs tell.
 fn same_object(entry: &TemplateEntry, item: &CustomSource) -> bool {
@@ -636,6 +670,13 @@ fn selection(entry: TemplateEntry) -> Selection {
 enum Watched {
     Template(watcher::Result<watcher::Event<crd::ReportTemplate>>),
     Default(watcher::Result<watcher::Event<ReportTemplateDefault>>),
+}
+
+/// Takes in that the pointer `object` is gone or going.
+fn remove_default_object(registry: &Registry, object: &ReportTemplateDefault) {
+    if let Some(owner) = object.metadata.name.as_deref().and_then(Scope::of_default) {
+        registry.remove_default(&owner, object.metadata.uid.as_deref());
+    }
 }
 
 /// Keeps the registry in step with the template objects of a namespace
@@ -694,15 +735,14 @@ pub async fn watch(client: Client, namespace: String, registry: Arc<Registry>) {
                 defaults_listed = true;
             }
             Watched::Default(Ok(watcher::Event::Apply(object))) => {
-                if let Some(owner) = object.metadata.name.as_deref().and_then(Scope::of_default) {
-                    // None while being deleted.
-                    registry.set_default(&owner, DefaultPointer::from_object(&object));
+                match DefaultPointer::from_object(&object) {
+                    Some(pointer) => registry.set_default(pointer),
+                    // Being deleted, or a name no pointer has.
+                    None => remove_default_object(&registry, &object),
                 }
             }
             Watched::Default(Ok(watcher::Event::Delete(object))) => {
-                if let Some(owner) = object.metadata.name.as_deref().and_then(Scope::of_default) {
-                    registry.set_default(&owner, None);
-                }
+                remove_default_object(&registry, &object);
             }
             Watched::Template(Err(error)) => {
                 tracing::warn!(%error, "watching report templates failed; retrying")
@@ -750,11 +790,12 @@ mod tests {
             },
             version: version.into(),
             updated_by: None,
+            uid: None,
         }
     }
 
     fn set(registry: &Registry, pointer: DefaultPointer) {
-        registry.set_default(&pointer.owner.clone(), Some(pointer));
+        registry.set_default(pointer);
     }
 
     const VALID: &str = "schemaVersion: 1\ndefaultLanguage: zh\ntitle: Custom\nblocks: []\n";
@@ -1040,7 +1081,7 @@ mod tests {
         assert_eq!(registry.default_entry(None).name, "generic");
         registry.apply(custom("mine", Some(VALID), "10"));
         assert_eq!(registry.default_entry(None).name, "mine");
-        registry.set_default(&Scope::Platform, None);
+        registry.remove_default(&Scope::Platform, None);
         assert_eq!(registry.default_entry(None).name, "generic");
         assert_eq!(registry.default_pointer(&Scope::Platform), None);
     }
@@ -1099,7 +1140,7 @@ mod tests {
             default(Some("t1")),
             (TemplateScope::Platform, "shared".into())
         );
-        registry.set_default(&Scope::Platform, None);
+        registry.remove_default(&Scope::Platform, None);
         assert_eq!(
             default(Some("t1")),
             (TemplateScope::Builtin, "generic".into())
@@ -1129,6 +1170,39 @@ mod tests {
         registry.replace_defaults(vec![pointer(tenant("t1"), "builtin", "generic", "2")]);
         assert!(registry.wait_for(&removed, wait).await);
         assert!(registry.wait_for(&change(tenant("t1"), "2"), wait).await);
+    }
+
+    #[tokio::test]
+    async fn tells_pointers_of_one_name_apart() {
+        let registry = registry();
+        let wait = Duration::from_millis(50);
+        let with_uid = |version: &str, uid: &str| DefaultPointer {
+            uid: Some(uid.into()),
+            ..pointer(Scope::Platform, "builtin", "generic", version)
+        };
+        let removed = |version: &str| Change::DefaultRemoved {
+            owner: Scope::Platform,
+            version: version.into(),
+        };
+        set(&registry, with_uid("1", "u1"));
+
+        // Deleted and created again while the watch was away.
+        registry.replace_defaults(vec![with_uid("2", "u2")]);
+        assert!(registry.wait_for(&removed("1"), wait).await);
+
+        // The same, seen by the watch without the deletion.
+        set(&registry, with_uid("3", "u3"));
+        assert!(registry.wait_for(&removed("2"), wait).await);
+        // Changes of one object remove nothing.
+        set(&registry, with_uid("4", "u3"));
+        assert!(!registry.wait_for(&removed("3"), wait).await);
+
+        // A deletion of an older object leaves the current one alone.
+        registry.remove_default(&Scope::Platform, Some("u2"));
+        assert!(registry.default_pointer(&Scope::Platform).is_some());
+        registry.remove_default(&Scope::Platform, Some("u3"));
+        assert!(registry.wait_for(&removed("4"), wait).await);
+        assert_eq!(registry.default_pointer(&Scope::Platform), None);
     }
 
     #[test]

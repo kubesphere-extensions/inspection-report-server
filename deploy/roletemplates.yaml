@@ -2,8 +2,9 @@
 # /kapis/cluster-inspection-report.nexus.kubesphere.io/v1alpha1/tenants/{tenant}/services/cluster-inspection/...,
 # which Nexus authorizes by the member's tenant roles. Nexus names the
 # resource by the first path segment after the service and the verb by the
-# method: POST /reports and /reports/export create reports, PUT and DELETE
-# /default-template update and delete default-template.
+# method: POST /reports and /reports/export create reports, PUT
+# /default-template updates default-template, and DELETE /default-template,
+# which names no object, is deletecollection.
 #
 # The platform routes, without /tenants/..., have no role here: only roles
 # that grant everything, such as platform administrators', reach them.
@@ -52,4 +53,4 @@ spec:
       verbs: ["get"]
     - apiGroups: ["cluster-inspection-report.nexus.kubesphere.io"]
       resources: ["default-template"]
-      verbs: ["update", "delete"]
+      verbs: ["update", "deletecollection"]

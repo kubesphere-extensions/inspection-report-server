@@ -149,13 +149,15 @@ impl Scope {
         is_valid_name(name).then_some((scope, name))
     }
 
-    /// Name of the default pointer of this scope; none for built-ins.
+    /// Name of the default pointer of this scope; none for built-ins and
+    /// for tenant names too long for one.
     pub fn default_object(&self) -> Option<String> {
-        match self {
-            Scope::Builtin => None,
-            Scope::Platform => Some(PLATFORM.to_owned()),
-            Scope::Tenant(tenant) => Some(format!("{TENANT_PREFIX}{tenant}")),
-        }
+        let object = match self {
+            Scope::Builtin => return None,
+            Scope::Platform => PLATFORM.to_owned(),
+            Scope::Tenant(tenant) => format!("{TENANT_PREFIX}{tenant}"),
+        };
+        (object.len() <= 253).then_some(object)
     }
 
     /// The scope a default pointer's name is of.
@@ -169,18 +171,9 @@ impl Scope {
 }
 
 /// Whether `name` can name a tenant: a DNS subdomain, as cluster-scoped
-/// objects are named.
+/// objects are named, whose labels are each a DNS label.
 pub fn is_tenant_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 253
-        && name.split('.').all(|label| {
-            !label.is_empty()
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-        })
+    name.len() <= 253 && name.split('.').all(is_valid_name)
 }
 
 /// Whether `name` can name a template: a DNS label, 1 to 63 lowercase
@@ -211,6 +204,24 @@ mod tests {
         }
         for name in ["", "-a", "a-", "A", "a.b", "a_b", "模板", &"a".repeat(64)] {
             assert!(!is_valid_name(name), "{name}");
+        }
+        let long = format!("{0}.{0}.{0}.{1}", "a".repeat(63), "a".repeat(61));
+        for name in ["t1", "a.b", "a-b.c", &long] {
+            assert!(is_tenant_name(name), "{name}");
+        }
+        let too_long = format!("{long}a");
+        for name in [
+            "",
+            "a..b",
+            ".a",
+            "a.",
+            "-a.b",
+            "a.b-",
+            "A",
+            &"a".repeat(64),
+            &too_long,
+        ] {
+            assert!(!is_tenant_name(name), "{name}");
         }
     }
 
@@ -259,6 +270,13 @@ mod tests {
         for object in ["tenant.", "tenant.T", "other"] {
             assert_eq!(Scope::of_default(object), None, "{object}");
         }
+        let tenant = |name: String| Scope::Tenant(name);
+        let long = format!("{}.{}", "a".repeat(63), "a".repeat(182));
+        assert_eq!(
+            tenant(long.clone()).default_object().map(|o| o.len()),
+            Some(253)
+        );
+        assert_eq!(tenant(format!("{long}a")).default_object(), None);
     }
 
     #[test]

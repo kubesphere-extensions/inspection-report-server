@@ -99,6 +99,13 @@ impl TemplateScope {
             TemplateScope::Tenant => "tenant",
         }
     }
+
+    /// The scope [`as_str`](Self::as_str) names; none for other strings.
+    pub fn parse(scope: &str) -> Option<Self> {
+        [Self::Builtin, Self::Platform, Self::Tenant]
+            .into_iter()
+            .find(|kind| kind.as_str() == scope)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

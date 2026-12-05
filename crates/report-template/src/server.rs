@@ -399,17 +399,17 @@ async fn export_report(
     route: Route,
     JsonBody(body): JsonBody<ExportBody>,
 ) -> Result<Response> {
-    let name = check_name(&body.name)
-        .map_err(Error::bad_request)?
-        .to_owned();
     let ReportBody {
         record,
         options,
         template,
     } = &body.report;
-    let task = record.task.metadata.name.clone();
-    // Another tenant's record is refused before saying anything about it.
+    // Another tenant's record is refused before saying anything else.
     route.check(record)?;
+    let name = check_name(&body.name)
+        .map_err(Error::bad_request)?
+        .to_owned();
+    let task = record.task.metadata.name.clone();
     if !record.task.is_finished() {
         return Err(Error::NotFinished { name: task });
     }
@@ -799,18 +799,12 @@ async fn set_default_template(
 ) -> Result<StatusCode> {
     let store = store(&state)?;
     let TemplateSelector { scope: kind, name } = body;
-    let scope = Scope::of(kind, route.tenant()).ok_or_else(|| {
-        Error::bad_request("tenant templates can be the default only of their tenant")
-    })?;
-    // A template that does not load is passed over, so it could not
-    // become the default.
-    if !state
+    // The template must be one a report of the route could name: a
+    // template that does not load is passed over, so it could not become
+    // the default.
+    state
         .registry
-        .get(&scope, &name)
-        .is_some_and(|entry| entry.template().is_some())
-    {
-        return Err(Error::TemplateNotFound { name });
-    }
+        .select(Some((kind, name.as_str())), route.tenant())?;
     let target = TemplateTarget {
         scope: kind.as_str().to_owned(),
         name,

@@ -746,7 +746,7 @@ jq '. + {template: {scope: "platform", name: "node-load"}, name: "巡检报告-2
 
 ### 8.1 方式一：通过模板写接口在线维护（推荐平台管理员）
 
-调用写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限，设置与取消默认模板需要 `default-template` 的 `update`、`delete` 权限（平台路由默认仅 `global-admin` 具备；租户路由见[租户模板](./templates.md#租户模板)）。写入前服务端会自动执行与 `/previews` 相同的全量校验，不合法时返回 `400` 且不写入。
+调用写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限，设置与取消默认模板需要 `default-template` 的 `update`、`deletecollection` 权限（`DELETE /default-template` 路径中没有对象名，Nexus 按 `deletecollection` 鉴权）（平台路由默认仅 `global-admin` 具备；租户路由见[租户模板](./templates.md#租户模板)）。写入前服务端会自动执行与 `/previews` 相同的全量校验，不合法时返回 `400` 且不写入。
 
 > 若上一节曾将 `REPORT` 切换为本地地址，执行本节前请先切回 Nexus 地址（本地目录模式不支持写接口，会返回 409）。
 
@@ -905,6 +905,6 @@ curl -sH "$AUTH" "$REPORT/templates" | jq '.items[] | {name, status, default, is
 | `... has more than 5000 items` | `table.rows`、`forEach` 或 `product()` 元素超过上限 | 为表格添加 `limit`（如 `limit: 200`），或在表达式中先过滤、聚合。 |
 | 某块区域渲染为错误积木 | 过滤器参数不合法（如 `datetime` 格式无效、`percent` 精度 > 100）、类型不匹配或表达式耗尽 fuel | 查看错误积木中的 `path`（如 `blocks[2].blocks[0]`）和 `message`，结合 `POST /previews` 定位修正。 |
 | `GET /templates` 中状态为 `stale` 或 `failed` | 通过 `kubectl`/Helm 写入了不合法的 YAML 或表达式 | 查看该条目的 `issues` 字段修复后重新 apply；推荐先用 `POST /previews` 校验再部署。 |
-| 写接口返回 `409 Conflict` | 尝试修改内置 `generic`、名称已被占用、乐观锁 `version` 过期，或服务运行在本地目录模式 | 确认模板名未冲突；先 `GET /templates/{name}` 获取最新 `version`；确认集群模式开启了 `templates.watch: true`。 |
+| 写接口返回 `409 Conflict` | 尝试修改内置 `generic`、名称已被占用、乐观锁 `version` 过期、租户模板数已达上限（默认 50），或服务运行在本地目录模式 | 确认模板名未冲突；先 `GET /templates/{name}` 获取最新 `version`；确认集群模式开启了 `templates.watch: true`。 |
 | 导出 PDF 返回失败 | 巡检记录尚未结束（`phase` 非终态）、所有集群均失败无有效数据，或 `name` 超过 200 字符 | 先通过 `POST /reports` 检查 `failedClusters` 与 `task.phase`，确认至少有一个健康集群。 |
 | 通过接口修改的模板过段时间被还原 | 该模板同时由 `deploy/kustomization.yaml` 管理，重新 `kubectl apply -k` 覆盖了在线修改 | 将长期修改写入 Kustomize overlay，或把该模板从清单中移除后纯接口维护。 |

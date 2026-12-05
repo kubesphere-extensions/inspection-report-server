@@ -236,6 +236,14 @@ mod tests {
     #[test]
     fn base_path_drops_the_trailing_slash() {
         assert_eq!(server("/kapis/a/v1/").base_path().unwrap(), "/kapis/a/v1");
+        assert_eq!(
+            ServerConfig::default().base_path().unwrap(),
+            DEFAULT_BASE_PATH
+        );
+    }
+
+    #[test]
+    fn takes_tenant_route_services_of_one_path_segment() {
         let tenants = |service: &str| TenantTemplatesConfig {
             service: service.into(),
             ..TenantTemplatesConfig::default()
@@ -247,10 +255,6 @@ mod tests {
         for service in ["", "a/b", "{x}", "A"] {
             assert!(tenants(service).service().is_err(), "{service:?}");
         }
-        assert_eq!(
-            ServerConfig::default().base_path().unwrap(),
-            DEFAULT_BASE_PATH
-        );
     }
 
     #[test]

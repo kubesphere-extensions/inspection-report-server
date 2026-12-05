@@ -27,7 +27,7 @@
 
 ### 通过接口维护
 
-写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限，设置与取消默认模板需要 `default-template` 的 `update`、`delete` 权限（平台路由只有 `global-admin` 这类拥有全部权限的角色，租户路由见下文「租户模板」），请求体的 JSON Schema 见 `schemas/template-*-request.schema.json`。保存前做与预览相同的校验（YAML 结构与表达式语法），不合法时返回 400 与 `issues`，不会写入。变量沿用下文「调试」一节：
+写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限，设置与取消默认模板需要 `default-template` 的 `update`、`deletecollection` 权限（`DELETE /default-template` 路径中没有对象名，Nexus 按 `deletecollection` 鉴权）（平台路由只有 `global-admin` 这类拥有全部权限的角色，租户路由见下文「租户模板」），请求体的 JSON Schema 见 `schemas/template-*-request.schema.json`。保存前做与预览相同的校验（YAML 结构与表达式语法），不合法时返回 400 与 `issues`，不会写入。变量沿用下文「调试」一节：
 
 ```bash
 # 新建：name 只能用 1 至 63 个小写字母、数字和 -，返回 201

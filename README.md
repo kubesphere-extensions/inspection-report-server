@@ -125,7 +125,7 @@ kubectl apply -k deploy/report-pdf/
 
 ### 权限
 
-平台路由没有入口角色，只有 `global-admin` 这类拥有全部权限的角色可以访问。租户路由由 Nexus 按成员在该租户的角色鉴权，资源为服务后的第一段路径（`reports`、`contexts`、`previews`、`templates`、`platform-templates`、`default-template`）。`roletemplates.yaml` 的租户级 RoleTemplate `cluster-inspection-report` 包含全部权限：生成与导出报告、读模板、增删改租户模板、设置与取消租户默认模板、预览与数据上下文；平台模板对租户只读。
+平台路由没有入口角色，只有 `global-admin` 这类拥有全部权限的角色可以访问。租户路由由 Nexus 按成员在该租户的角色鉴权，资源为服务后的第一段路径（`reports`、`contexts`、`previews`、`templates`、`platform-templates`、`default-template`），动词按方法与路径中有无对象名确定：`DELETE /default-template` 没有对象名，为 `deletecollection`。`roletemplates.yaml` 的租户级 RoleTemplate `cluster-inspection-report` 包含全部权限：生成与导出报告、读模板、增删改租户模板、设置与取消租户默认模板、预览与数据上下文；平台模板对租户只读。
 
 权限约定：平台管理员可以访问平台巡检与集群巡检（平台路由与所有租户路由）；租户只能使用集群巡检。该 RoleTemplate 带 `aggregate-to-admin`，租户管理员 `admin` 默认拥有；Nexus 内置的 `project-admin` 与 `regular` 按名称列出模板（`templateNames`）、不按标签聚合，所以其他成员默认没有，由租户管理员以该 RoleTemplate 组成角色后授予，与 host-management 等服务的做法一致。
 
