@@ -52,10 +52,60 @@ pub struct Notice {
     pub message: String,
 }
 
+/// The template a report was rendered with.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TemplateRef {
     pub name: String,
+    /// Whether it is built in, the same as `scope` being `builtin`.
     pub builtin: bool,
+    /// Where it comes from; names are unique only within a scope. Documents
+    /// of template services from before scopes lack it, which reads as
+    /// `platform`.
+    #[serde(default)]
+    pub scope: TemplateScope,
+}
+
+/// Where a template comes from.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum TemplateScope {
+    /// Compiled into the template service, such as `generic`.
+    Builtin,
+    /// Shared by every tenant of the inspection service.
+    #[default]
+    Platform,
+    /// Of the tenant whose route the request came through.
+    Tenant,
+}
+
+impl TemplateScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TemplateScope::Builtin => "builtin",
+            TemplateScope::Platform => "platform",
+            TemplateScope::Tenant => "tenant",
+        }
+    }
+
+    /// The scope [`as_str`](Self::as_str) names; none for other strings.
+    pub fn parse(scope: &str) -> Option<Self> {
+        [Self::Builtin, Self::Platform, Self::Tenant]
+            .into_iter()
+            .find(|kind| kind.as_str() == scope)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

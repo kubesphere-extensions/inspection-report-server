@@ -4,7 +4,7 @@
 
 状态：第一期的报告服务已实现（求值引擎、数据规范化、内置 `generic` 与随部署清单下发的 `customized` 模板、JSON Schema、PDF、模板 watch、限制、报告与预览接口），已以 `APIService` 注册到 Nexus；第二期的模板写接口与默认模板接口已实现；控制台尚未改为提交记录数据，`generic` 与 `customized` 尚未用真实巡检记录核对。模板的写法见[报告模板编写指南](./templates.md)。
 
-已拆分为报告模板服务与 PDF 渲染服务（交付第 1 步，Nexus Chart 尚未加入 PDF 渲染服务）；模板已改存 CRD，默认模板改为指针并记录创建者与修改者（交付第 2 步）；集群巡检的租户模板已确定但尚未实现，见[拆分与租户模板（规划）](#拆分与租户模板规划)。其余章节描述现状，与规划冲突处已注明；下文的「报告服务」指报告模板服务，PDF 由 PDF 渲染服务生成。术语见 [CONTEXT.md](../CONTEXT.md)。
+已拆分为报告模板服务与 PDF 渲染服务（交付第 1 步，Nexus Chart 尚未加入 PDF 渲染服务）；模板已改存 CRD，默认模板改为指针并记录创建者与修改者（交付第 2 步）；集群巡检的租户路由、租户模板与 `{scope, name}` 引用已实现（交付第 3 步，services-museum 尚未拆出两个巡检 Chart），见[拆分与租户模板](#拆分与租户模板)。下文的「报告服务」指报告模板服务，PDF 由 PDF 渲染服务生成。术语见 [CONTEXT.md](../CONTEXT.md)。
 
 ## 背景
 
@@ -60,10 +60,10 @@ Nexus Console ──① 读取记录、巡检任务、type=json 原始结果─�
 - 把提交的记录、巡检任务与各集群的原始结果规范化为数据上下文。
 - 按模板求值，输出 `ReportDocument`。
 - 导出时把 `ReportDocument` 交给 PDF 渲染服务，由它生成 Typst 并编译 PDF（[ADR 0001](./adr/0001-split-at-the-report-document.md)）。PDF 渲染服务不可达、超时或不接受文档版本时，导出返回 503。
-- 维护模板：内置模板、`ReportTemplate` 中的平台模板、校验、回退与平台默认模板。
+- 维护模板：内置模板、`ReportTemplate` 中的平台模板与租户模板、校验、回退与默认模板。
 - 资源限制。
 
-报告服务不做认证与授权，也不检查 `Authorization`：能否读取记录由控制台访问 Nexus 巡检 API 时判断，能否调用报告服务由 Nexus 入口鉴权判断。服务只以 ClusterIP 暴露，以 `APIService` 注册到 Nexus（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）后经 Nexus 转发访问。Nexus 原样转发 `/kapis/{group}/{version}/...` 路径，不剥前缀，因此接口挂在 `server.base_path` 下，默认即该前缀。
+报告服务不做认证与授权，也不检查 `Authorization`：能否读取记录由控制台访问 Nexus 巡检 API 时判断，能否调用报告服务由 Nexus 鉴权判断。服务只以 ClusterIP 暴露，以 `APIService` 注册到 Nexus（平台巡检 group `platform-inspection-report.nexus.kubesphere.io`，集群巡检 `cluster-inspection-report.nexus.kubesphere.io`，version 都是 `v1alpha1`）后经 Nexus 转发访问。Nexus 原样转发 `/kapis/{group}/{version}/...` 路径，不剥前缀，因此接口挂在 `server.base_path` 下，默认即平台巡检的前缀。唯一的例外是租户路由的记录检查：租户只能提交本租户的记录，见[接口](#接口)。
 
 控制台只渲染 `ReportDocument`，不感知模板。
 
@@ -73,8 +73,9 @@ Nexus Console ──① 读取记录、巡检任务、type=json 原始结果─�
 
 - 镜像只内置通用模板 `generic`，只读，随版本升级，保留该名称。它是兜底：没有平台模板、平台模板从未成功加载，或本地不连接 Kubernetes 启动时，仍有模板可用。需要定制时复制为平台模板，副本不随升级变化。
 - `customized` 依赖 cmft 规则组，只适用于部分环境，因此不编译进镜像，作为平台模板下发：内容在 `deploy/templates/customized.yaml`，`deploy/kustomization.yaml` 把它填入 `deploy/templates.yaml` 中的 `ReportTemplate/platform.customized`。各环境可在 overlay 中删除、修改或替换它，也可按同样方式增加其他模板。
-- 平台模板存为报告服务所在命名空间的命名空间级 CRD `ReportTemplate`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`，[ADR 0002](./adr/0002-templates-as-a-crd.md)），对象名 `platform.<模板名>`，内容在 `spec.source`。模板名为 DNS label（1 至 63 个小写字母、数字或 `-`），因此规划中的 `tenant.<tenant>.<name>` 可以无歧义地拆分。报告服务 watch 这些对象，变更秒级生效；其他前缀的对象忽略。
-- 平台默认模板由指针 `ReportTemplateDefault/platform` 指定，`spec.template` 为 `{scope: builtin | platform, name}`；没有指针，或指向的模板不存在、无法加载时使用内置 `generic`。指针不随模板删除而改变，同名模板再次创建后重新生效。
+- 平台模板与租户模板存为报告服务所在命名空间的命名空间级 CRD `ReportTemplate`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`，[ADR 0002](./adr/0002-templates-as-a-crd.md)），对象名 `platform.<模板名>` 或 `tenant.<租户>.<模板名>`，内容在 `spec.source`。模板名为 DNS label（1 至 63 个小写字母、数字或 `-`，不含 `.`），租户名为 DNS subdomain，因此对象名按最后一个 `.` 无歧义地拆分。报告服务 watch 这些对象，变更秒级生效；名字不合规则的对象忽略。内置模板名在每个范围都保留。
+- 租户的模板与默认模板指针带指向 Nexus `Tenant`（`tenant.nexus.kubesphere.io/v1alpha1`，集群级）的 ownerReference（不设 `blockOwnerDeletion`），删除租户时由垃圾回收一并删除。写入前读取 `Tenant` 取其 UID，租户不存在时返回 404，因此服务账号需要集群级的 `get tenants`。每个租户的模板数以模板表计数，上限 `tenant_templates.max_per_tenant`（默认 50），超出时新建返回 409；并发新建可能略微超出，上限只为约束内存。
+- 默认模板由指针 `ReportTemplateDefault` 指定：平台的名为 `platform`，租户的名为 `tenant.<租户>`，`spec.template` 为 `{scope: builtin | platform | tenant, name}`，`tenant` 只用于租户指针，指本租户的模板。报告依次使用租户指针、平台指针与内置 `generic`：指针缺失，或指向的模板不存在、无法加载时落到下一级。指针不随模板删除而改变，同名模板再次创建后重新生效。
 - 新建与修改时，以 Nexus 转发的 `X-Remote-User` 记录创建者与最后修改者（注解 `inspection-report.nexus.kubesphere.io/created-by`、`updated-by`），默认模板指针记录设置者。该请求头不带签名，只能用于记录，可信的前提是只有 Nexus 能访问报告服务（见 NetworkPolicy）。
 - CRD 放在巡检 Chart 的 `crds/` 目录，Helm 只在不存在时创建、从不升级，所以 schema 保持宽松：`spec` 保留未知字段，`scope` 是字符串而非枚举，已预留 `status` 子资源。CRD 由 `crates/report-template/src/template/crd.rs` 生成到 `deploy/crds/`。
 - 交付工程师可用 Helm values 为客户提供模板；平台管理员在控制台维护（第二期）。
@@ -190,20 +191,29 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 ## 接口
 
-路径相对 `server.base_path`（默认 `/kapis/inspection-report.nexus.kubesphere.io/v1alpha1`），探针 `/healthz`、`/readyz` 在根路径。参数都在 JSON 请求体中，不接受查询参数；请求体的 JSON Schema 见 `schemas/*-request.schema.json`。
+路径相对 `server.base_path`（默认 `/kapis/platform-inspection-report.nexus.kubesphere.io/v1alpha1`），探针 `/healthz`、`/readyz` 在根路径。参数都在 JSON 请求体中，不接受查询参数；请求体的 JSON Schema 见 `schemas/*-request.schema.json`。
+
+`server.base_path` 下是平台路由。`tenant_templates.enabled` 打开时（只有集群巡检），同一组接口另挂在租户路由 `{base_path}/tenants/{tenant}/services/{tenant_templates.service}` 下（服务默认 `cluster-inspection`），Nexus 对这类路径按租户范围鉴权。两种路由的差别：
+
+- 平台路由的模板写接口与默认模板接口作用于平台模板与平台指针；租户路由的作用于本租户模板与租户指针。
+- `GET /templates` 在平台路由列出内置与平台模板，在租户路由另含本租户模板，条目带 `scope`，按范围再按名称排序。`GET /templates/{name}` 在平台路由读内置与平台模板，在租户路由只读本租户模板；租户路由另有只读的 `GET /platform-templates/{name}` 读取内置与平台模板，供复制为租户模板。
+- 租户路由只接受本租户的记录：`task.metadata.labels["inspection.nexus.kubesphere.io/tenant"]` 须等于路径中的租户，否则 403，导出时先于其他检查。平台路由接受任何记录。
+- 路径中的租户名不是 DNS subdomain 时返回 404。
 
 | 接口                                  | 请求体                                                    | 返回 / 用途                                            | 分期   |
 | ------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------ | ------ |
-| `POST /reports`                       | `{ task, plan?, results, scope?, lang?, tz?, template? }` | `ReportDocument`                                       | 第一期 |
+| `POST /reports`                       | `{ task, plan?, results, scope?, lang?, tz?, template? }`，`template` 为 `{ scope, name }` | `ReportDocument`                                       | 第一期 |
 | `POST /reports/export`                | 同上，另加 `name`                                         | `application/pdf`                                      | 第一期 |
 | `POST /contexts`                      | `{ task, plan?, results, scope?, lang?, tz? }`            | 数据上下文，供模板作者对照字段                         | 第一期 |
 | `POST /previews`                      | 同 `/contexts`，另加 `source`（模板 YAML）                | 用未保存的模板试算，返回 `ReportDocument`              | 第一期 |
-| `GET /templates`                      | -                                                         | 模板列表：名称、显示名、内置或平台、默认、状态与错误、`createdBy`、`updatedBy`；另有默认模板指针 `defaultTemplate` | 第一期 |
+| `GET /templates`                      | -                                                         | 模板列表：名称、范围、显示名、内置、默认、状态与错误、`createdBy`、`updatedBy`；另有本路由的默认模板指针 `defaultTemplate` | 第一期 |
 | `GET /templates/{name}`               | -                                                         | 模板内容                                               | 第一期 |
-| `POST /templates`                     | `{ name, source }`                                        | 校验后新建平台模板，201；未生效时 202                  | 第二期 |
+| `GET /platform-templates/{name}`      | -                                                         | 仅租户路由：内置或平台模板的内容                       | 第 3 步 |
+| `POST /templates`                     | `{ name, source }`                                        | 校验后新建本路由的模板，201；未生效时 202              | 第二期 |
 | `PUT /templates/{name}`               | `{ source, version? }`                                    | 校验后更新，`version` 过期时 409；未生效时 202         | 第二期 |
-| `DELETE /templates/{name}`            | -                                                         | 删除平台模板，204；未生效时 202                        | 第二期 |
-| `PUT /default-template`               | `{ name }`                                                | 设置平台默认模板，204；未生效时 202                    | 第二期 |
+| `DELETE /templates/{name}`            | -                                                         | 删除本路由的模板，204；未生效时 202                    | 第二期 |
+| `PUT /default-template`               | `{ scope, name }`                                         | 设置本路由的默认模板，204；未生效时 202                | 第二期 |
+| `DELETE /default-template`            | -                                                         | 取消本路由的默认模板，204；未生效时 202                | 第 3 步 |
 
 - `task`、`results` 必填（没有集群结果时显式传 `[]`），`plan` 可省略。三者是控制台从 Nexus 巡检 API 读到的原样数据：`GET tasks/{name}` 的记录、`GET plans/{plan}` 的巡检任务、`GET tasks/{name}/report?type=json` 的 `items`。不认识的字段忽略；`results[].result` 只接受对象或 `null`，类型不符（如多序列化一次成为字符串）时返回 422。
 - `scope` 为 `platform`（默认）或 `cluster`，只决定数据上下文的 `scope`。
@@ -213,19 +223,19 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 - 导出的 PDF 含出错积木时，响应带 `x-report-has-errors: true`。
 - 失败时返回带 `message` 的 JSON，包括无法解析的请求体；模板不合法时另带 `issues`（位置与原因）。
 - 模板写接口：报告服务以自身服务账号写 `ReportTemplate`，谁能调用由 Nexus 入口鉴权决定；`X-Remote-User` 只记入注解，不用于授权。因此报告服务只能由 Nexus 访问：部署清单带 NetworkPolicy，只放行 `kubesphere-nexus-system` 中 `app: ks-nexus-apiserver` 的 Pod，防止其他工作负载绕过 Nexus 借用服务账号或冒充用户。新建时写入创建者与修改者；更新以 merge patch 只替换 `spec.source` 并写入修改者（没有该请求头时清除修改者，而不是保留上一位的），不触及 `spec` 中的其他字段，新版本加入的可选字段不会被旧版本的更新抹掉；patch 带读取时的资源版本作前置条件，防止覆盖并发的修改；请求带 `version` 且与读取的版本不同（包括空字符串）时直接返回 409。删除以读取时的资源版本和 UID 作前置条件。正在删除（带 `deletionTimestamp`，如有 finalizer）的对象视为不存在，watch 与重新列举也不再加载它。内存中的模板表只由 watch 按 Kubernetes 的变更顺序更新，写接口不直接修改它：写入成功后等待 watch 送达本次写入再返回：新建、更新按资源版本（模板表当前即为该版本也算送达，无变更的保存不产生事件），删除按被删除时的资源版本（删除以它为前置条件）。因此响应之后的请求看到的是本次写入或更晚的变更，迟到的响应也不会把模板表退回旧版本、删掉重建的模板或恢复已删除的模板。watch 与重新列举按 UID 区分同名的新旧对象：同名重建视为旧对象已删除，新对象不沿用旧对象最后可用的版本。watch 超过 5 秒仍未送达时返回 202，表示写入已保存但尚未生效。`PUT`、`DELETE` 的模板名不合法时返回 404。内置模板名不可新建、更新或删除（409）；以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
-- 默认模板接口：指定的模板须在模板表中且能渲染（无法加载的模板设为默认也会被跳过，没有意义），否则返回 404；指定 `generic` 时指向内置模板。以 server-side apply（field manager `inspection-report-server`）创建或改写指针 `ReportTemplateDefault/platform` 的 `spec.template` 与设置者注解，一次请求完成，不改动任何模板，也不需要串行。没有 `X-Remote-User` 时不带设置者注解，只清除本服务先前写入的设置者；其他 field manager（如 kubectl）写入的设置者保留。经 Nexus 的请求都带该请求头，此时会强制覆盖设置者。随后等待 watch 送达指针的新版本，送达返回 204，超时返回 202。`GET /templates` 的 `defaultTemplate` 返回指针（`scope`、`name`、`updatedBy`），条目的 `default` 标出实际生效的模板。
+- 默认模板接口：指定的模板须在模板表中且能渲染（无法加载的模板设为默认也会被跳过，没有意义），否则返回 404；`scope` 为 `tenant` 时指本租户的模板，平台路由上返回 400。以 server-side apply（field manager `inspection-report-server`）创建或改写本路由的指针（`ReportTemplateDefault/platform` 或 `tenant.<租户>`，后者带指向 `Tenant` 的 ownerReference）的 `spec.template` 与设置者注解，一次请求完成，不改动任何模板，也不需要串行。没有 `X-Remote-User` 时不带设置者注解，只清除本服务先前写入的设置者；其他 field manager（如 kubectl）写入的设置者保留。经 Nexus 的请求都带该请求头，此时会强制覆盖设置者。随后等待 watch 送达指针的新版本，送达返回 204，超时返回 202。`DELETE /default-template` 以读取时的资源版本与 UID 为前置条件删除本路由的指针，等待 watch 送达删除后返回 204（指针本不存在时直接 204，并发修改时 409），报告随即落到下一级默认模板。`GET /templates` 的 `defaultTemplate` 返回本路由的指针（`scope`、`name`、`updatedBy`，未设置时为 null），条目的 `default` 标出实际生效的模板：租户路由没有租户指针时为平台默认模板。
 
 ## 模板选择
 
-- 请求以 `template` 指定模板，未指定时使用平台默认模板。指定的模板不存在或无法加载时返回 404，由控制台提示后决定是否改用默认模板。
+- 请求以 `template: {scope, name}` 指定模板，未指定时依次使用租户默认模板（租户路由）、平台默认模板与 `generic`。指定的模板不存在或无法加载时返回 404，由控制台提示后决定是否改用默认模板；平台路由指定 `tenant` 时返回 400。报告文档的 `template` 带 `scope`。
 - 报告服务不读取巡检任务上的任何注解。巡检任务如何记录所选模板（如注解 `inspection.nexus.kubesphere.io/report-template`）由控制台与 Nexus 决定，控制台读出后作为 `template` 提交。
-- 所有模板对平台巡检与集群巡检、对所有租户可见。模板可按数据上下文的 `scope` 调整内容。规划中两个巡检服务各管各的模板，集群巡检另有租户模板，模板以 `{scope, name}` 指定。
+- 平台巡检与集群巡检各有一份报告模板服务，各管各的平台模板。集群巡检的平台模板对所有租户可见，租户模板只对本租户可见。模板可按数据上下文的 `scope` 调整内容。
 
 ## 依赖方
 
 ### Nexus 后端
 
-- 以 `APIService` 转发报告服务，入口鉴权决定谁能调用报告、预览与模板接口。清单见 `deploy/`：入口 `GlobalRole` 为所有已登录用户放行 `reports`（`create`）与 `templates`（`get`、`list`）；预览、数据上下文与第二期的模板写接口、默认模板接口（`default-template` 的 `update`）只对拥有相应权限的角色（如 `global-admin`）开放。
+- 以 `APIService` 转发报告服务，鉴权决定谁能调用报告、预览与模板接口。平台路由没有入口角色，只对拥有全部权限的角色（如 `global-admin`）开放。租户路由按租户角色鉴权，清单见 `deploy/roletemplates.yaml`：租户级 RoleTemplate `cluster-inspection-report` 包含租户路由的全部权限，带 `aggregate-to-admin` 并入租户 `admin`。其他成员由租户管理员以它组成角色后授予，不需要改动 Nexus。
 - 提供每个集群原始 `InspectResult` 的透传，暂定 `GET tasks/{name}/report?type=json` 返回 `{ items: [{ cluster, provider?, result?, error? }] }`。KubeEye 只有单条读取支持 `type=json`，后端按记录的集群逐个读取。
 - 若控制台以巡检任务注解记录所选模板，巡检任务的创建与编辑接口需保存并返回该注解。
 
@@ -282,9 +292,9 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 ## 待确认
 
 - `type=json` 透传接口的最终路径与形状。
-- 由哪些平台角色访问预览、数据上下文、模板写接口与默认模板接口（第二期模板菜单）。目前只有 `global-admin` 可以访问；预览会渲染调用者提交的任意模板，报告服务不检查模板管理权限，应只开放给可管理模板的用户。规划中已确定：平台路由只对平台管理员开放，租户路由的权限见[拆分与租户模板（规划）](#拆分与租户模板规划)。
+- 权限暂定：平台管理员可以访问平台巡检与集群巡检；租户只能使用集群巡检，平台模板只读。租户管理员默认拥有全部权限，其他成员由租户管理员授予。
 
-## 拆分与租户模板（规划）
+## 拆分与租户模板
 
 决策与取舍见 [ADR 0001](./adr/0001-split-at-the-report-document.md)、[ADR 0002](./adr/0002-templates-as-a-crd.md)。
 
@@ -306,12 +316,13 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 - 平台路由保持现有路径，只对平台管理员开放；删除面向所有已登录用户的 `inspection-report-authenticated`。
 - 租户路由：同一组接口挂在 `/kapis/{group}/v1alpha1/tenants/{tenant}/services/cluster-inspection/` 下。Nexus 只对带 `services/{service}` 段的路径按租户范围鉴权。`GET templates` 返回三层合并的列表并标出范围；`templates/{name}` 的增删改只作用于本租户模板。
-- 请求体与 `PUT default-template` 以 `{scope: builtin|platform|tenant, name}` 指定模板，请求体升版本；`ReportDocument.template` 增加范围。
+- 请求体与 `PUT default-template` 以 `{scope: builtin|platform|tenant, name}` 指定模板；请求体没有版本字段，直接替换，不兼容旧格式。`ReportDocument.template` 增加 `scope`，属于新增字段，文档版本不变；PDF 渲染服务把缺少 `scope` 的文档读作 `platform`。
 - 租户路由校验记录所属任务的 `inspection.nexus.kubesphere.io/tenant` 标签等于路径中的租户。租户预览只能使用本租户的集群巡检记录。
-- 租户权限暂不细分：一个 RoleTemplate（`service-ref: cluster-inspection`、`scope: tenant`）包含读模板、生成与导出报告、增删改租户模板、设租户默认、预览与数据上下文，聚合进 `admin`、`project-admin`、`regular`。
+- 租户权限暂不细分：一个 RoleTemplate `cluster-inspection-report`（`service-ref: cluster-inspection`、`scope: tenant`）包含读模板、生成与导出报告、增删改租户模板、设置与取消租户默认、预览与数据上下文，以 `aggregate-to-admin` 并入 `admin`，租户管理员默认拥有。Nexus 内置的 `project-admin`、`regular` 按名称（`templateNames`）列出模板，不按标签聚合，外部服务无法加入；为不改动 Nexus，其他成员由租户管理员以该 RoleTemplate 组成角色后授予，与 host-management 的做法一致。
+- 平台路由与租户路由都有 `DELETE default-template`，取消本路由的指针，落到下一级默认模板。
 
 ### 交付
 
 1. 拆出 PDF 渲染服务，对外行为不变（本仓库已完成；清单见 `deploy/report-pdf/`）；Nexus Chart 加入 PDF 渲染服务（未完成）。
 2. 模板存储改为 CRD，默认模板改为指针，记录创建者与修改者（本仓库已完成；Chart 的 `crds/` 与以 `lookup` 创建 `customized` 随第 3 步拆分 Chart 时完成）。
-3. 租户路由、租户模板与 `{scope, name}` 引用；services-museum 拆出 `platform-inspection` 与 `cluster-inspection` 两个 Chart。
+3. 租户路由、租户模板与 `{scope, name}` 引用（本仓库已完成；`deploy/` 改为集群巡检的参照清单）；services-museum 拆出 `platform-inspection` 与 `cluster-inspection` 两个 Chart（未完成）。

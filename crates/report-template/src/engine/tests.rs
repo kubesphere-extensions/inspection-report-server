@@ -62,6 +62,7 @@ fn render(engine: &Engine, source: &str, context: &DataContext) -> ReportDocumen
         template_ref: TemplateRef {
             name: "test".into(),
             builtin: false,
+            scope: report_document::TemplateScope::Platform,
         },
         context,
         notices: Vec::new(),

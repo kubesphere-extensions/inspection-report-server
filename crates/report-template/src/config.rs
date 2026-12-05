@@ -20,6 +20,7 @@ use crate::{
 pub struct Config {
     pub server: ServerConfig,
     pub templates: TemplatesConfig,
+    pub tenant_templates: TenantTemplatesConfig,
     pub render: RenderConfig,
     pub pdf: PdfConfig,
 }
@@ -38,8 +39,11 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
 }
 
-/// Group and version the server registers with Nexus as an `APIService`.
-pub const DEFAULT_BASE_PATH: &str = "/kapis/inspection-report.nexus.kubesphere.io/v1alpha1";
+/// Group and version the server registers with Nexus as an `APIService`:
+/// platform inspection's. Cluster inspection's server serves
+/// `/kapis/cluster-inspection-report.nexus.kubesphere.io/v1alpha1`.
+pub const DEFAULT_BASE_PATH: &str =
+    "/kapis/platform-inspection-report.nexus.kubesphere.io/v1alpha1";
 
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -102,6 +106,48 @@ impl Default for TemplatesConfig {
             dir: None,
             max_bytes: 1024 * 1024,
         }
+    }
+}
+
+/// Tenant templates, which only cluster inspection has.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TenantTemplatesConfig {
+    /// Serve the API on tenant routes too, under
+    /// `{base_path}/tenants/{tenant}/services/{service}`, where tenants
+    /// keep templates of their own.
+    pub enabled: bool,
+    /// The Nexus service in tenant routes, whose name Nexus authorizes
+    /// tenant requests by.
+    pub service: String,
+    /// Templates each tenant may have.
+    pub max_per_tenant: usize,
+}
+
+impl Default for TenantTemplatesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            service: "cluster-inspection".into(),
+            max_per_tenant: 50,
+        }
+    }
+}
+
+impl TenantTemplatesConfig {
+    /// `service`, checked to be one path segment Nexus can forward.
+    pub fn service(&self) -> Result<&str> {
+        let service = self.service.as_str();
+        let valid = !service.is_empty()
+            && service
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !valid {
+            return Err(Error::internal(format!(
+                "tenant_templates.service must be lowercase letters, digits and '-': {service:?}"
+            )));
+        }
+        Ok(service)
     }
 }
 
@@ -194,6 +240,21 @@ mod tests {
             ServerConfig::default().base_path().unwrap(),
             DEFAULT_BASE_PATH
         );
+    }
+
+    #[test]
+    fn takes_tenant_route_services_of_one_path_segment() {
+        let tenants = |service: &str| TenantTemplatesConfig {
+            service: service.into(),
+            ..TenantTemplatesConfig::default()
+        };
+        assert_eq!(
+            TenantTemplatesConfig::default().service().unwrap(),
+            "cluster-inspection"
+        );
+        for service in ["", "a/b", "{x}", "A"] {
+            assert!(tenants(service).service().is_err(), "{service:?}");
+        }
     }
 
     #[test]

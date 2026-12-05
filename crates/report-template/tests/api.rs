@@ -19,9 +19,9 @@ use report_template::{
     error::{Error, Result},
     pdf::PdfClient,
     record::PLAN_NAME_LABEL,
-    server::{AppState, DELIVERY_TIMEOUT, router},
+    server::{AppState, DELIVERY_TIMEOUT, TenantRoutes, router},
     template::{
-        crd::TemplateTarget,
+        crd::{Scope, TemplateTarget},
         registry::{CustomSource, DefaultPointer, Registry},
         store::TemplateStore,
     },
@@ -66,6 +66,9 @@ fn api(path: &str) -> String {
     format!("{DEFAULT_BASE_PATH}{path}")
 }
 
+/// Templates each tenant may have in the apps of these tests.
+const MAX_TENANT_TEMPLATES: usize = 2;
+
 fn app() -> Router {
     app_with(Limits::default(), 1 << 20)
 }
@@ -93,6 +96,10 @@ fn app_with_store(
         pdf: pdf_client(),
         store,
         delivery_timeout: DELIVERY_TIMEOUT,
+        tenants: Some(TenantRoutes {
+            service: "cluster-inspection".into(),
+            max_templates: MAX_TENANT_TEMPLATES,
+        }),
     };
     router(state, DEFAULT_BASE_PATH, max_body_bytes)
 }
@@ -100,11 +107,8 @@ fn app_with_store(
 /// The `custom` template at `version`, which every app starts with at 7.
 fn custom_template(version: &str, source: &str) -> CustomSource {
     CustomSource {
-        name: "custom".into(),
-        source: Some(source.into()),
-        version: version.into(),
         uid: Some("uid-custom".into()),
-        ..CustomSource::default()
+        ..CustomSource::platform("custom", Some(source.into()), version)
     }
 }
 
@@ -129,8 +133,8 @@ enum Watch {
 struct MemoryStore {
     registry: Arc<Registry>,
     watch: Watch,
-    templates: Mutex<BTreeMap<String, CustomSource>>,
-    default: Mutex<Option<DefaultPointer>>,
+    templates: Mutex<BTreeMap<(Scope, String), CustomSource>>,
+    defaults: Mutex<BTreeMap<Scope, DefaultPointer>>,
     next_version: Mutex<u64>,
 }
 
@@ -138,8 +142,8 @@ struct MemoryStore {
 #[derive(Clone)]
 enum Event {
     Apply(CustomSource),
-    Delete(String, String),
-    Default(Option<DefaultPointer>),
+    Delete(Scope, String, String),
+    Default(Scope, Option<DefaultPointer>),
 }
 
 impl MemoryStore {
@@ -148,10 +152,10 @@ impl MemoryStore {
             registry,
             watch,
             templates: Mutex::new(BTreeMap::from([(
-                "custom".to_owned(),
+                (Scope::Platform, "custom".to_owned()),
                 custom_template("7", CUSTOM),
             )])),
-            default: Mutex::new(None),
+            defaults: Mutex::new(BTreeMap::new()),
             next_version: Mutex::new(8),
         }
     }
@@ -165,8 +169,12 @@ impl MemoryStore {
     fn deliver(registry: &Registry, event: Event) {
         match event {
             Event::Apply(item) => registry.apply(item),
-            Event::Delete(name, uid) => registry.remove(&name, Some(&uid)),
-            Event::Default(pointer) => registry.set_default(pointer),
+            Event::Delete(scope, name, uid) => registry.remove(&scope, &name, Some(&uid)),
+            Event::Default(owner, Some(pointer)) => {
+                assert_eq!(owner, pointer.owner);
+                registry.set_default(pointer)
+            }
+            Event::Default(owner, None) => registry.remove_default(&owner, None),
         }
     }
 
@@ -179,19 +187,23 @@ impl MemoryStore {
                 Self::deliver(&self.registry, write);
                 // Another client's change is stored too.
                 let later = later();
-                let mut templates = self.templates.lock().unwrap();
                 match &later {
                     Event::Apply(item) => {
-                        templates.insert(item.name.clone(), item.clone());
+                        let key = (item.scope.clone(), item.name.clone());
+                        self.templates.lock().unwrap().insert(key, item.clone());
                     }
-                    Event::Delete(name, _) => {
-                        templates.remove(name);
+                    Event::Delete(scope, name, _) => {
+                        let key = (scope.clone(), name.clone());
+                        self.templates.lock().unwrap().remove(&key);
                     }
-                    Event::Default(pointer) => {
-                        *self.default.lock().unwrap() = pointer.clone();
+                    Event::Default(owner, pointer) => {
+                        let mut defaults = self.defaults.lock().unwrap();
+                        match pointer {
+                            Some(pointer) => defaults.insert(owner.clone(), pointer.clone()),
+                            None => defaults.remove(owner),
+                        };
                     }
                 }
-                drop(templates);
                 Self::deliver(&self.registry, later);
             }
             Watch::Stalled => {}
@@ -220,6 +232,7 @@ impl MemoryStore {
 impl TemplateStore for MemoryStore {
     fn create(
         &self,
+        scope: Scope,
         name: String,
         source: String,
         actor: Option<String>,
@@ -227,25 +240,25 @@ impl TemplateStore for MemoryStore {
         Box::pin(async move {
             let item = {
                 let mut templates = self.templates.lock().unwrap();
-                if templates.contains_key(&name) {
+                let key = (scope.clone(), name.clone());
+                if templates.contains_key(&key) {
                     return Err(Error::TemplateExists { name });
                 }
                 let version = self.version();
                 let item = CustomSource {
-                    name: name.clone(),
-                    source: Some(source),
                     uid: Some(format!("uid-{name}-{version}")),
-                    version,
                     created_by: actor.clone(),
                     updated_by: actor,
+                    scope: scope.clone(),
+                    ..CustomSource::platform(&name, Some(source), &version)
                 };
-                templates.insert(name.clone(), item.clone());
+                templates.insert(key, item.clone());
                 item
             };
             let uid = item.uid.clone().unwrap();
             // Another client deletes it right away.
-            let deleted = Event::Delete(name.clone(), uid.clone());
-            let older = Event::Delete(name, "uid-before".into());
+            let deleted = Event::Delete(scope.clone(), name.clone(), uid.clone());
+            let older = Event::Delete(scope, name, "uid-before".into());
             self.written(Event::Apply(item.clone()), older, || deleted);
             Ok(item)
         })
@@ -253,6 +266,7 @@ impl TemplateStore for MemoryStore {
 
     fn update(
         &self,
+        scope: Scope,
         name: String,
         source: String,
         version: Option<String>,
@@ -261,7 +275,7 @@ impl TemplateStore for MemoryStore {
         Box::pin(async move {
             let (item, previous) = {
                 let mut templates = self.templates.lock().unwrap();
-                let Some(item) = templates.get_mut(&name) else {
+                let Some(item) = templates.get_mut(&(scope, name.clone())) else {
                     return Err(Error::TemplateNotFound { name });
                 };
                 if version.is_some_and(|version| version != item.version) {
@@ -282,16 +296,17 @@ impl TemplateStore for MemoryStore {
         })
     }
 
-    fn delete(&self, name: String) -> BoxFuture<'_, Result<String>> {
+    fn delete(&self, scope: Scope, name: String) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            let Some(item) = self.templates.lock().unwrap().remove(&name) else {
+            let key = (scope.clone(), name.clone());
+            let Some(item) = self.templates.lock().unwrap().remove(&key) else {
                 return Err(Error::TemplateNotFound { name });
             };
             let uid = item.uid.clone().unwrap();
             // Another client creates it again right away.
             let version = item.version.clone();
             self.written(
-                Event::Delete(name, uid.clone()),
+                Event::Delete(scope, name, uid.clone()),
                 Event::Apply(item.clone()),
                 || {
                     Event::Apply(CustomSource {
@@ -306,26 +321,44 @@ impl TemplateStore for MemoryStore {
 
     fn set_default(
         &self,
+        owner: Scope,
         target: TemplateTarget,
         actor: Option<String>,
     ) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
             let (pointer, previous) = {
-                let mut default = self.default.lock().unwrap();
+                let mut defaults = self.defaults.lock().unwrap();
                 let pointer = DefaultPointer {
+                    owner: owner.clone(),
                     target,
                     version: self.version(),
                     updated_by: actor,
+                    uid: None,
                 };
-                (pointer.clone(), default.replace(pointer))
+                (pointer.clone(), defaults.insert(owner.clone(), pointer))
             };
             let version = pointer.version.clone();
             self.written(
-                Event::Default(Some(pointer.clone())),
-                Event::Default(previous),
-                || Event::Default(Some(pointer)),
+                Event::Default(owner.clone(), Some(pointer.clone())),
+                Event::Default(owner.clone(), previous),
+                || Event::Default(owner, Some(pointer)),
             );
             Ok(version)
+        })
+    }
+
+    fn remove_default(&self, owner: Scope) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async move {
+            let Some(previous) = self.defaults.lock().unwrap().remove(&owner) else {
+                return Ok(None);
+            };
+            let version = previous.version.clone();
+            self.written(
+                Event::Default(owner.clone(), None),
+                Event::Default(owner.clone(), Some(previous)),
+                || Event::Default(owner, None),
+            );
+            Ok(Some(version))
         })
     }
 }
@@ -425,7 +458,7 @@ async fn renders_reports_with_the_requested_template() {
     let document = json_of(&body);
     assert_eq!(
         document["template"],
-        json!({ "name": "generic", "builtin": true })
+        json!({ "name": "generic", "builtin": true, "scope": "builtin" })
     );
     assert_eq!(document["schemaVersion"], 1);
 
@@ -435,7 +468,7 @@ async fn renders_reports_with_the_requested_template() {
         &api("/reports"),
         Some(with(
             record("t", "Succeeded"),
-            json!({ "template": "custom" }),
+            json!({ "template": { "scope": "platform", "name": "custom" } }),
         )),
     )
     .await;
@@ -456,7 +489,7 @@ async fn renders_reports_with_the_requested_template() {
         &api("/reports"),
         Some(with(
             record("t", "Succeeded"),
-            json!({ "template": "generic" }),
+            json!({ "template": { "scope": "builtin", "name": "generic" } }),
         )),
     )
     .await;
@@ -469,7 +502,7 @@ async fn renders_reports_with_the_requested_template() {
         &api("/reports"),
         Some(with(
             record("t", "Succeeded"),
-            json!({ "template": "nope" }),
+            json!({ "template": { "scope": "platform", "name": "nope" } }),
         )),
     )
     .await;
@@ -681,6 +714,7 @@ fn app_with_pdf(pdf: PdfClient) -> Router {
         pdf: Arc::new(pdf),
         store: None,
         delivery_timeout: DELIVERY_TIMEOUT,
+        tenants: None,
     };
     router(state, DEFAULT_BASE_PATH, 1 << 20)
 }
@@ -831,13 +865,19 @@ async fn serves_contexts_templates_and_previews() {
 
     let (_, body, _) = call(&app, "GET", &api("/templates"), None).await;
     let list = json_of(&body);
-    let names: Vec<&str> = list["items"]
+    let names: Vec<(&str, &str)> = list["items"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|item| item["name"].as_str().unwrap())
+        .map(|item| {
+            (
+                item["scope"].as_str().unwrap(),
+                item["name"].as_str().unwrap(),
+            )
+        })
         .collect();
-    assert_eq!(names, ["custom", "generic"]);
+    // Built-in templates first, then by name.
+    assert_eq!(names, [("builtin", "generic"), ("platform", "custom")]);
     let generic = list["items"]
         .as_array()
         .unwrap()
@@ -904,7 +944,7 @@ async fn creates_updates_and_deletes_templates() {
         &api("/reports"),
         Some(with(
             record("t", "Succeeded"),
-            json!({ "template": "mine" }),
+            json!({ "template": { "scope": "platform", "name": "mine" } }),
         )),
     )
     .await;
@@ -1009,7 +1049,7 @@ async fn creates_updates_and_deletes_templates() {
         &api("/reports"),
         Some(with(
             record("t", "Succeeded"),
-            json!({ "template": "mine" }),
+            json!({ "template": { "scope": "platform", "name": "mine" } }),
         )),
     )
     .await;
@@ -1099,8 +1139,9 @@ async fn refuses_template_writes_without_a_store() {
         (
             "PUT",
             "/default-template",
-            Some(json!({ "name": "custom" })),
+            Some(json!({ "scope": "platform", "name": "custom" })),
         ),
+        ("DELETE", "/default-template", None),
     ] {
         let (status, body, _) = call(&app, method, &api(path), body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{method} {path}");
@@ -1131,6 +1172,7 @@ async fn writes_the_watch_has_not_delivered_are_accepted() {
         pdf: pdf_client(),
         store: Some(Arc::new(MemoryStore::new(registry, Watch::Stalled))),
         delivery_timeout: std::time::Duration::from_millis(20),
+        tenants: None,
     };
     let app = router(state, DEFAULT_BASE_PATH, 1 << 20);
 
@@ -1161,9 +1203,11 @@ async fn writes_the_watch_has_not_delivered_are_accepted() {
         &app,
         "PUT",
         &api("/default-template"),
-        Some(json!({ "name": "custom" })),
+        Some(json!({ "scope": "platform", "name": "custom" })),
     )
     .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, _, _) = call(&app, "DELETE", &api("/default-template"), None).await;
     assert_eq!(status, StatusCode::ACCEPTED);
 
     let (status, _, _) = call(&app, "DELETE", &api("/templates/custom"), None).await;
@@ -1308,7 +1352,7 @@ async fn sets_the_default_template() {
         Some("alice"),
         "PUT",
         &api("/default-template"),
-        Some(json!({ "name": "custom" })),
+        Some(json!({ "scope": "platform", "name": "custom" })),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -1322,7 +1366,7 @@ async fn sets_the_default_template() {
     assert_eq!(report_template(&app).await, "custom");
 
     assert_eq!(
-        set_default(&app, json!({ "name": "mine" })).await,
+        set_default(&app, json!({ "scope": "platform", "name": "mine" })).await,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
@@ -1343,7 +1387,7 @@ async fn sets_the_default_template() {
     );
 
     assert_eq!(
-        set_default(&app, json!({ "name": "generic" })).await,
+        set_default(&app, json!({ "scope": "builtin", "name": "generic" })).await,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
@@ -1356,7 +1400,7 @@ async fn sets_the_default_template() {
     assert_eq!(report_template(&app).await, "generic");
 
     // Deleting the default falls back to generic; the pointer stays.
-    set_default(&app, json!({ "name": "mine" })).await;
+    set_default(&app, json!({ "scope": "platform", "name": "mine" })).await;
     let (status, _, _) = call(&app, "DELETE", &api("/templates/mine"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(
@@ -1367,14 +1411,20 @@ async fn sets_the_default_template() {
         )
     );
     assert_eq!(report_template(&app).await, "generic");
-    set_default(&app, json!({ "name": "generic" })).await;
+    set_default(&app, json!({ "scope": "builtin", "name": "generic" })).await;
 
     for (body, expected) in [
-        (json!({ "name": "missing" }), StatusCode::NOT_FOUND),
-        (json!({ "name": "a/b" }), StatusCode::NOT_FOUND),
+        (
+            json!({ "scope": "platform", "name": "missing" }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({ "scope": "platform", "name": "a/b" }),
+            StatusCode::NOT_FOUND,
+        ),
         (json!({}), StatusCode::UNPROCESSABLE_ENTITY),
         (
-            json!({ "name": "mine", "version": "1" }),
+            json!({ "scope": "platform", "name": "mine", "version": "1" }),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
     ] {
@@ -1387,16 +1437,13 @@ async fn sets_the_default_template() {
 async fn only_templates_that_load_can_be_the_default() {
     let app = app_with_store(Limits::default(), 1 << 20, |registry| {
         registry.apply(CustomSource {
-            name: "broken".into(),
-            source: Some("schemaVersion: 1\n".into()),
-            version: "1".into(),
             uid: Some("uid-broken".into()),
-            ..CustomSource::default()
+            ..CustomSource::platform("broken", Some("schemaVersion: 1\n".into()), "1")
         });
         Some(Arc::new(MemoryStore::new(registry, Watch::InOrder)))
     });
     assert_eq!(
-        set_default(&app, json!({ "name": "broken" })).await,
+        set_default(&app, json!({ "scope": "platform", "name": "broken" })).await,
         StatusCode::NOT_FOUND
     );
     assert_eq!(report_template(&app).await, "generic");
@@ -1406,13 +1453,466 @@ async fn only_templates_that_load_can_be_the_default() {
 async fn sets_the_default_once_a_lagging_watch_delivered_it() {
     let app = app_watching(Watch::Lagging);
     assert_eq!(
-        set_default(&app, json!({ "name": "custom" })).await,
+        set_default(&app, json!({ "scope": "platform", "name": "custom" })).await,
         StatusCode::NO_CONTENT
     );
     assert_eq!(report_template(&app).await, "custom");
     assert_eq!(
-        set_default(&app, json!({ "name": "generic" })).await,
+        set_default(&app, json!({ "scope": "builtin", "name": "generic" })).await,
         StatusCode::NO_CONTENT
     );
+    assert_eq!(report_template(&app).await, "generic");
+}
+
+/// `path` on the route of `tenant`.
+fn tenant_api(tenant: &str, path: &str) -> String {
+    api(&format!(
+        "/tenants/{tenant}/services/cluster-inspection{path}"
+    ))
+}
+
+/// `path` on the route of `tenant`, or the platform's for none.
+fn route(tenant: Option<&str>, path: &str) -> String {
+    match tenant {
+        Some(tenant) => tenant_api(tenant, path),
+        None => api(path),
+    }
+}
+
+/// A finished record of an inspection of `tenant`.
+fn tenant_record(tenant: &str) -> Value {
+    let mut record = record("t", "Succeeded");
+    record["task"]["metadata"]["labels"] =
+        json!({ "inspection.nexus.kubesphere.io/tenant": tenant });
+    record
+}
+
+#[tokio::test]
+async fn tenant_routes_take_only_the_tenants_records() {
+    let app = app();
+    let mut unlabelled = record("t", "Succeeded");
+    let export = |record: Value| with(record, json!({ "name": "x" }));
+    for path in ["/reports", "/contexts", "/reports/export"] {
+        let body = |record: Value| {
+            if path == "/reports/export" {
+                export(record)
+            } else {
+                record
+            }
+        };
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            &tenant_api("t1", path),
+            Some(body(tenant_record("t1"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        for record in [tenant_record("t2"), unlabelled.clone()] {
+            let (status, response, _) =
+                call(&app, "POST", &tenant_api("t1", path), Some(body(record))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(
+                json_of(&response)["message"],
+                "inspection record t does not belong to tenant t1"
+            );
+        }
+        // The platform reads every tenant's records.
+        let (status, _, _) = call(&app, "POST", &api(path), Some(body(tenant_record("t2")))).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+    }
+
+    // Refused before anything else, even a bad name.
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        &tenant_api("t1", "/reports/export"),
+        Some(with(tenant_record("t2"), json!({ "name": " " }))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Refused before anything is said about the record.
+    unlabelled["task"]["status"]["phase"] = json!("Running");
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        &tenant_api("t1", "/reports/export"),
+        Some(export(unlabelled)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let preview = with(tenant_record("t2"), json!({ "source": CUSTOM }));
+    let (status, _, _) = call(&app, "POST", &tenant_api("t1", "/previews"), Some(preview)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let preview = with(tenant_record("t1"), json!({ "source": CUSTOM }));
+    let (status, body, _) = call(&app, "POST", &tenant_api("t1", "/previews"), Some(preview)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_of(&body)["template"]["scope"], "tenant");
+}
+
+#[tokio::test]
+async fn serves_tenant_routes_only_of_valid_tenants_and_the_service() {
+    let app = app();
+    for (path, expected) in [
+        (
+            "/tenants/t1/services/cluster-inspection/templates",
+            StatusCode::OK,
+        ),
+        (
+            "/tenants/a.b/services/cluster-inspection/templates",
+            StatusCode::OK,
+        ),
+        (
+            "/tenants/T1/services/cluster-inspection/templates",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/tenants/t1/services/platform-inspection/templates",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, _, _) = call(&app, "GET", &api(path), None).await;
+        assert_eq!(status, expected, "{path}");
+    }
+    // Platform inspection serves no tenants.
+    let app = app_with_pdf(pdf_client_owned());
+    let (status, _, _) = call(&app, "GET", &tenant_api("t1", "/templates"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+fn pdf_client_owned() -> PdfClient {
+    PdfClient::new(pdf_renderer_url(), Duration::from_secs(30)).unwrap()
+}
+
+/// `(scope, name)` of every template the route lists.
+async fn listed(app: &Router, tenant: Option<&str>) -> Vec<(String, String)> {
+    let (_, body, _) = call(app, "GET", &route(tenant, "/templates"), None).await;
+    json_of(&body)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["scope"].as_str().unwrap().to_owned(),
+                item["name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+    items
+        .iter()
+        .map(|(scope, name)| ((*scope).to_owned(), (*name).to_owned()))
+        .collect()
+}
+
+async fn create(
+    app: &Router,
+    tenant: Option<&str>,
+    name: &str,
+    source: &str,
+) -> (StatusCode, Value) {
+    let (status, body, _) = call(
+        app,
+        "POST",
+        &route(tenant, "/templates"),
+        Some(json!({ "name": name, "source": source })),
+    )
+    .await;
+    (status, json_of(&body))
+}
+
+#[tokio::test]
+async fn keeps_tenant_templates_apart() {
+    let app = app();
+    let mine = CUSTOM.replace("Custom", "Mine");
+    let (status, created) = create(&app, Some("t1"), "mine", &mine).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        (&created["scope"], &created["builtin"]),
+        (&json!("tenant"), &json!(false))
+    );
+    // Names are unique only within a scope.
+    assert_eq!(
+        create(&app, Some("t2"), "mine", CUSTOM).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        create(&app, None, "mine", CUSTOM).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        create(&app, Some("t1"), "mine", CUSTOM).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        create(&app, Some("t1"), "generic", CUSTOM).await.0,
+        StatusCode::CONFLICT
+    );
+
+    let builtin_and_platform = [
+        ("builtin", "generic"),
+        ("platform", "custom"),
+        ("platform", "mine"),
+    ];
+    assert_eq!(listed(&app, None).await, pairs(&builtin_and_platform));
+    let mut t1 = builtin_and_platform.to_vec();
+    t1.push(("tenant", "mine"));
+    assert_eq!(listed(&app, Some("t1")).await, pairs(&t1));
+
+    // `/templates` on a tenant route are the tenant's own; the others are
+    // read through `/platform-templates`.
+    for (path, expected) in [
+        (
+            tenant_api("t1", "/templates/mine"),
+            Some("Mine {{ task.name }}"),
+        ),
+        (tenant_api("t3", "/templates/mine"), None),
+        (tenant_api("t1", "/templates/custom"), None),
+        (tenant_api("t1", "/templates/generic"), None),
+        (
+            tenant_api("t1", "/platform-templates/custom"),
+            Some("Custom {{ task.name }}"),
+        ),
+        (
+            tenant_api("t1", "/platform-templates/mine"),
+            Some("Custom {{ task.name }}"),
+        ),
+        (tenant_api("t1", "/platform-templates/missing"), None),
+    ] {
+        let (status, body, _) = call(&app, "GET", &path, None).await;
+        match expected {
+            Some(title) => {
+                assert_eq!(status, StatusCode::OK, "{path}");
+                assert!(
+                    json_of(&body)["source"].as_str().unwrap().contains(title),
+                    "{path}"
+                );
+            }
+            None => assert_eq!(status, StatusCode::NOT_FOUND, "{path}"),
+        }
+    }
+    let (status, body, _) = call(
+        &app,
+        "GET",
+        &tenant_api("t1", "/platform-templates/generic"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_of(&body)["scope"], "builtin");
+    let (status, _, _) = call(&app, "GET", &api("/platform-templates/generic"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "only tenant routes have it");
+
+    // Reports name tenant templates only on their tenant's route.
+    let named = |scope: &str| json!({ "template": { "scope": scope, "name": "mine" } });
+    for (tenant, scope, expected) in [
+        (Some("t1"), "tenant", Some("Mine t")),
+        (Some("t1"), "platform", Some("Custom t")),
+        (Some("t3"), "tenant", None),
+        (None, "tenant", None),
+    ] {
+        let record = tenant.map_or_else(|| record("t", "Succeeded"), tenant_record);
+        let (status, body, _) = call(
+            &app,
+            "POST",
+            &route(tenant, "/reports"),
+            Some(with(record, named(scope))),
+        )
+        .await;
+        match expected {
+            Some(title) => {
+                assert_eq!(status, StatusCode::OK, "{tenant:?} {scope}");
+                assert_eq!(json_of(&body)["title"], title);
+                assert_eq!(json_of(&body)["template"]["scope"], scope);
+            }
+            None => assert!(status.is_client_error(), "{tenant:?} {scope}: {status}"),
+        }
+    }
+
+    // A tenant writes only its own templates.
+    for (method, name) in [("PUT", "custom"), ("DELETE", "custom"), ("PUT", "generic")] {
+        let body = (method == "PUT").then(|| json!({ "source": CUSTOM }));
+        let (status, _, _) = call(
+            &app,
+            method,
+            &tenant_api("t1", &format!("/templates/{name}")),
+            body,
+        )
+        .await;
+        let expected = if name == "generic" {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(status, expected, "{method} {name}");
+    }
+    let (status, body, _) = call(
+        &app,
+        "PUT",
+        &tenant_api("t1", "/templates/mine"),
+        Some(json!({ "source": CUSTOM.replace("Custom", "Edited") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_of(&body)["scope"], "tenant");
+    let (status, _, _) = call(&app, "DELETE", &tenant_api("t1", "/templates/mine"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = call(&app, "GET", &tenant_api("t2", "/templates/mine"), None).await;
+    assert_eq!(status, StatusCode::OK, "other tenants keep theirs");
+    let (status, _, _) = call(&app, "GET", &api("/templates/mine"), None).await;
+    assert_eq!(status, StatusCode::OK, "the platform keeps its own");
+}
+
+#[tokio::test]
+async fn limits_the_templates_of_each_tenant() {
+    let app = app();
+    for name in ["a", "b"] {
+        assert_eq!(
+            create(&app, Some("t1"), name, CUSTOM).await.0,
+            StatusCode::CREATED
+        );
+    }
+    let (status, body) = create(&app, Some("t1"), "c", CUSTOM).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["message"], "tenant t1 already has 2 report templates");
+    // Other tenants and the platform have room of their own.
+    assert_eq!(
+        create(&app, Some("t2"), "c", CUSTOM).await.0,
+        StatusCode::CREATED
+    );
+    for name in ["c", "d"] {
+        assert_eq!(
+            create(&app, None, name, CUSTOM).await.0,
+            StatusCode::CREATED
+        );
+    }
+    let (status, _, _) = call(&app, "DELETE", &tenant_api("t1", "/templates/a"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        create(&app, Some("t1"), "c", CUSTOM).await.0,
+        StatusCode::CREATED
+    );
+}
+
+/// `(scope, name)` of the template a report on the route of `tenant` that
+/// names none renders with.
+async fn default_of(app: &Router, tenant: Option<&str>) -> (Value, Value) {
+    let record = tenant.map_or_else(|| record("t", "Succeeded"), tenant_record);
+    let (status, body, _) = call(app, "POST", &route(tenant, "/reports"), Some(record)).await;
+    assert_eq!(status, StatusCode::OK);
+    let template = &json_of(&body)["template"];
+    (template["scope"].clone(), template["name"].clone())
+}
+
+async fn set_default_on(app: &Router, tenant: Option<&str>, scope: &str, name: &str) -> StatusCode {
+    call(
+        app,
+        "PUT",
+        &route(tenant, "/default-template"),
+        Some(json!({ "scope": scope, "name": name })),
+    )
+    .await
+    .0
+}
+
+/// The default the route lists as set, and the item it marks default.
+async fn listed_default(app: &Router, tenant: Option<&str>) -> (Value, (Value, Value)) {
+    let (_, body, _) = call(app, "GET", &route(tenant, "/templates"), None).await;
+    let list = json_of(&body);
+    let marked: Vec<_> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["default"] == true)
+        .map(|item| (item["scope"].clone(), item["name"].clone()))
+        .collect();
+    assert_eq!(marked.len(), 1);
+    (list["defaultTemplate"].clone(), marked[0].clone())
+}
+
+#[tokio::test]
+async fn tenants_set_defaults_of_their_own() {
+    let app = app();
+    assert_eq!(
+        create(&app, Some("t1"), "mine", CUSTOM).await.0,
+        StatusCode::CREATED
+    );
+    let at = |scope: &str, name: &str| (json!(scope), json!(name));
+
+    // Without defaults of their own, tenants use the platform's.
+    assert_eq!(
+        set_default_on(&app, None, "platform", "custom").await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(default_of(&app, Some("t1")).await, at("platform", "custom"));
+    assert_eq!(
+        listed_default(&app, Some("t1")).await,
+        (Value::Null, at("platform", "custom"))
+    );
+
+    assert_eq!(
+        set_default_on(&app, Some("t1"), "tenant", "mine").await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(default_of(&app, Some("t1")).await, at("tenant", "mine"));
+    assert_eq!(
+        listed_default(&app, Some("t1")).await,
+        (
+            json!({ "scope": "tenant", "name": "mine", "updatedBy": null }),
+            at("tenant", "mine")
+        )
+    );
+    assert_eq!(default_of(&app, Some("t2")).await, at("platform", "custom"));
+    assert_eq!(default_of(&app, None).await, at("platform", "custom"));
+
+    for (tenant, scope, name, expected) in [
+        (Some("t1"), "tenant", "missing", StatusCode::NOT_FOUND),
+        (Some("t2"), "tenant", "mine", StatusCode::NOT_FOUND),
+        (None, "tenant", "mine", StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            set_default_on(&app, tenant, scope, name).await,
+            expected,
+            "{tenant:?} {scope} {name}"
+        );
+    }
+    assert_eq!(
+        set_default_on(&app, Some("t2"), "builtin", "generic").await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(default_of(&app, Some("t2")).await, at("builtin", "generic"));
+
+    // Deleting a tenant's default template falls back to the platform's.
+    let (status, _, _) = call(&app, "DELETE", &tenant_api("t1", "/templates/mine"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(default_of(&app, Some("t1")).await, at("platform", "custom"));
+
+    // So does removing the tenant's default, and the platform's falls
+    // back to generic.
+    let (status, _, _) = call(&app, "DELETE", &tenant_api("t2", "/default-template"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(default_of(&app, Some("t2")).await, at("platform", "custom"));
+    assert_eq!(listed_default(&app, Some("t2")).await.0, Value::Null);
+    let (status, _, _) = call(&app, "DELETE", &api("/default-template"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(default_of(&app, Some("t2")).await, at("builtin", "generic"));
+    assert_eq!(default_of(&app, None).await, at("builtin", "generic"));
+    // Removing a default that is not set changes nothing.
+    let (status, _, _) = call(&app, "DELETE", &api("/default-template"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn removes_the_default_once_a_lagging_watch_delivered_it() {
+    let app = app_watching(Watch::Lagging);
+    assert_eq!(
+        set_default_on(&app, None, "platform", "custom").await,
+        StatusCode::NO_CONTENT
+    );
+    let (status, _, _) = call(&app, "DELETE", &api("/default-template"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(report_template(&app).await, "generic");
 }

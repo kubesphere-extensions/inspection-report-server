@@ -3,7 +3,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: inspection-report-server
-  namespace: service-inspection
+  namespace: service-cluster-inspection
 spec:
   type: ClusterIP
   selector:

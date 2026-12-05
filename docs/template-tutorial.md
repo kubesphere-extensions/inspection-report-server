@@ -40,11 +40,13 @@
 | --- | --- | --- |
 | 内置兜底模板 `generic` | 编译进服务镜像（[`crates/report-template/src/template/builtin/generic.yaml`](../crates/report-template/src/template/builtin/generic.yaml)） | 只读，不可修改或删除，同名的平台模板会被忽略。适用于任何规则组；当未配置默认模板、默认模板已删除或无法加载，或本地无 Kubernetes 运行时作为兜底。 |
 | 随部署下发的模板 `customized` | 内容位于 [`deploy/templates/customized.yaml`](../deploy/templates/customized.yaml)，由 `deploy/kustomization.yaml` 填入 `deploy/templates.yaml` 中的 `ReportTemplate/platform.customized` | 不编译进镜像（`builtin: false`），依赖 `cmft` 规则组（集群健康看板）。各环境可在 Kustomize overlay 中删除、替换或补充。 |
-| 平台模板 | 报告服务所在命名空间（默认 `service-inspection`）下的 `ReportTemplate` 对象 | 对象名为 `platform.<模板名>`，内容放在 `spec.source`；模板名为 1 至 63 个小写字母、数字或 `-`。可通过写接口、`kubectl`/Helm 或 Kustomize overlay 管理，变更秒级生效。 |
+| 平台模板 | 报告服务所在命名空间（平台巡检 `service-platform-inspection`，集群巡检 `service-cluster-inspection`）下的 `ReportTemplate` 对象 | 平台巡检与集群巡检各有一份。对象名为 `platform.<模板名>`，内容放在 `spec.source`；模板名为 1 至 63 个小写字母、数字或 `-`。可通过写接口、`kubectl`/Helm 或 Kustomize overlay 管理，变更秒级生效。 |
 
-### 1.3 平台默认模板规则
+集群巡检另有租户模板（`ReportTemplate/tenant.<租户>.<模板名>`），只对本租户可见，经租户路由维护，见[模板编写指南](./templates.md#租户模板)。
 
-报告请求未指定 `template` 字段时，报告服务按默认模板指针 `ReportTemplateDefault/platform` 选择模板：
+### 1.3 默认模板规则
+
+报告请求未指定 `template` 字段时，报告服务按默认模板指针 `ReportTemplateDefault/platform` 选择模板（集群巡检的租户路由先看租户指针 `tenant.<租户>`，没有或指向的模板不可用时再看平台指针）：
 
 1. 指针指向的模板存在且**可渲染**（状态为 `ready` 或保留了上一可用版本的 `stale`）时使用它。指针由 `PUT /default-template` 设置，`spec.template` 为 `{scope: platform, name: <模板名>}` 或 `{scope: builtin, name: generic}`。
 2. 没有指针，或指向的模板已删除、从未加载成功（`failed`）时，回退使用内置 `generic`。指针不会因模板删除而改变：同名模板再次创建后重新生效。
@@ -662,7 +664,8 @@ export NEXUS="https://<nexus-host>"
 export TOKEN="<your-token>"
 
 INSPECTION="$NEXUS/kapis/inspection.nexus.kubesphere.io/v1alpha1/services/inspection"
-REPORT="$NEXUS/kapis/inspection-report.nexus.kubesphere.io/v1alpha1"
+# 集群巡检为 cluster-inspection-report.nexus.kubesphere.io
+REPORT="$NEXUS/kapis/platform-inspection-report.nexus.kubesphere.io/v1alpha1"
 AUTH="Authorization: Bearer $TOKEN"
 
 # 1. 拉取巡检记录、巡检任务与各集群 type=json 原始结果
@@ -696,12 +699,12 @@ APP_SERVER__PORT=8081 cargo run --bin report-pdf
 本地启动后，将 `REPORT` 指向本地地址即可免鉴权调试：
 
 ```bash
-REPORT="http://127.0.0.1:8080/kapis/inspection-report.nexus.kubesphere.io/v1alpha1"
+REPORT="http://127.0.0.1:8080/kapis/platform-inspection-report.nexus.kubesphere.io/v1alpha1"
 ```
 
 ### 7.3 查看上下文、试算预览与导出 PDF
 
-> **在线调试权限说明**：若通过 Nexus 访问线上的报告服务（而非本地 `127.0.0.1:8080`），普通已登录用户默认仅拥有 `POST /reports`、`POST /reports/export` 与 `GET /templates` 权限；调用 `POST /contexts` 和 `POST /previews` 还需要对应资源的 `create` 权限（默认仅 `global-admin` 等管理员角色具备）。
+> **在线调试权限说明**：若通过 Nexus 访问线上的报告服务（而非本地 `127.0.0.1:8080`），平台路由只对 `global-admin` 这类拥有全部权限的角色开放；集群巡检的租户路由（`$REPORT/tenants/<租户>/services/cluster-inspection`）对租户管理员及其授权的成员开放，且只接受本租户的记录。
 
 1. **查看规范化后的数据上下文**（核对字段名、Prometheus 样本标签、findings 结构）：
 
@@ -724,13 +727,13 @@ jq --rawfile s ./my-templates/node-load.yaml '. + {source: $s}' record.json |
 3. **验证已保存模板的报告文档与 PDF 导出**：
 
 ```bash
-# 生成 ReportDocument（template 省略时使用平台默认模板）
-jq '. + {template: "node-load"}' record.json |
+# 生成 ReportDocument（template 省略时使用默认模板）
+jq '. + {template: {scope: "platform", name: "node-load"}}' record.json |
   curl -sH "$AUTH" -H 'Content-Type: application/json' \
     -X POST "$REPORT/reports" -d @- | jq .
 
 # 导出 PDF（需提供 1–200 字符的 name，且巡检记录已完成且至少有一个健康集群）
-jq '. + {template: "node-load", name: "巡检报告-2026-12-03"}' record.json |
+jq '. + {template: {scope: "platform", name: "node-load"}, name: "巡检报告-2026-12-03"}' record.json |
   curl -sD headers.txt -H "$AUTH" -H 'Content-Type: application/json' \
     -X POST "$REPORT/reports/export" -d @- -o report.pdf
 ```
@@ -743,12 +746,12 @@ jq '. + {template: "node-load", name: "巡检报告-2026-12-03"}' record.json |
 
 ### 8.1 方式一：通过模板写接口在线维护（推荐平台管理员）
 
-调用写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限，设置默认模板需要 `default-template` 的 `update` 权限（默认仅 `global-admin` 具备）。写入前服务端会自动执行与 `/previews` 相同的全量校验，不合法时返回 `400` 且不写入。
+调用写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限，设置与取消默认模板需要 `default-template` 的 `update`、`deletecollection` 权限（`DELETE /default-template` 路径中没有对象名，Nexus 按 `deletecollection` 鉴权）（平台路由默认仅 `global-admin` 具备；租户路由见[租户模板](./templates.md#租户模板)）。写入前服务端会自动执行与 `/previews` 相同的全量校验，不合法时返回 `400` 且不写入。
 
 > 若上一节曾将 `REPORT` 切换为本地地址，执行本节前请先切回 Nexus 地址（本地目录模式不支持写接口，会返回 409）。
 
 ```bash
-REPORT="$NEXUS/kapis/inspection-report.nexus.kubesphere.io/v1alpha1"
+REPORT="$NEXUS/kapis/platform-inspection-report.nexus.kubesphere.io/v1alpha1"
 
 # 1. 查看所有模板及状态（ready / stale / failed）；defaultTemplate 为默认模板指针，条目的 default 标出实际生效的模板
 curl -sH "$AUTH" "$REPORT/templates" | jq .
@@ -770,28 +773,31 @@ jq -n --rawfile s ./my-templates/node-load.yaml --arg v "$VERSION" '{source: $s,
 # 5. 删除模板，成功返回 204
 curl -sH "$AUTH" -X DELETE "$REPORT/templates/node-load"
 
-# 6. 设为平台默认模板，成功返回 204；name 为 generic 时回退到内置模板
+# 6. 设为平台默认模板，成功返回 204；{"scope": "builtin", "name": "generic"} 为内置模板
 curl -sH "$AUTH" -H 'Content-Type: application/json' \
-  -X PUT "$REPORT/default-template" -d '{"name": "node-load"}'
+  -X PUT "$REPORT/default-template" -d '{"scope": "platform", "name": "node-load"}'
+
+# 7. 取消平台默认模板，成功返回 204，报告回退到 generic
+curl -sH "$AUTH" -X DELETE "$REPORT/default-template"
 ```
 
 关键行为说明：
 - **即时生效与 202 响应**：返回 `201`/`200`/`204` 时，服务内存中的模板表已经同步本次写入，后续报告请求可立即使用。若 watch 在 5 秒内未收到本次事件（如连接重连中），接口返回 `202 Accepted`，表示对象已保存，待 watch 同步后生效。
 - **创建者与修改者**：经 Nexus 调用时，新建与更新以 `X-Remote-User` 记录创建者与最后修改者，模板列表与详情返回 `createdBy`、`updatedBy`。
-- **409 冲突场景**：内置模板（`generic`）不可修改/删除/同名新建；名称已被占用；`version` 过期；服务以 `templates.dir` 启动或关闭了 `templates.watch`。
+- **409 冲突场景**：内置模板（`generic`）不可修改/删除/同名新建；名称已被占用；`version` 过期；租户模板已达上限；服务以 `templates.dir` 启动或关闭了 `templates.watch`。
 - **删除影响**：删除不校验巡检任务引用；之后再请求该模板返回 `404`。删除的若是默认模板，报告回退到 `generic`。
-- **设置默认模板**：只改写默认模板指针，不改动任何模板；指定的模板不存在或无法渲染（`failed`）时返回 `404`；指定 `generic` 时指向内置模板。
+- **设置默认模板**：只改写默认模板指针，不改动任何模板；请求体为 `{scope, name}`，指定的模板不存在或无法渲染（`failed`）时返回 `404`；`{scope: builtin, name: generic}` 指向内置模板。`DELETE /default-template` 取消指针。
 
 ### 8.2 方式二：通过 `kubectl` / Helm 直接管理 ReportTemplate
 
-在报告服务所在命名空间（默认 `service-inspection`）创建 `ReportTemplate` 对象（完整示例见 [`examples/report-template.yaml`](../examples/report-template.yaml)）：
+在报告服务所在命名空间（下例为平台巡检的 `service-platform-inspection`）创建 `ReportTemplate` 对象（完整示例见 [`examples/report-template.yaml`](../examples/report-template.yaml)）：
 
 ```yaml
 apiVersion: inspection-report.nexus.kubesphere.io/v1alpha1
 kind: ReportTemplate
 metadata:
   name: platform.node-load    # platform.<模板名>
-  namespace: service-inspection
+  namespace: service-platform-inspection
 spec:
   source: |
     schemaVersion: 1
@@ -808,7 +814,7 @@ apiVersion: inspection-report.nexus.kubesphere.io/v1alpha1
 kind: ReportTemplateDefault
 metadata:
   name: platform
-  namespace: service-inspection
+  namespace: service-platform-inspection
 spec:
   template: { scope: platform, name: node-load }
 ```
@@ -841,7 +847,7 @@ curl -sH "$AUTH" "$REPORT/templates" | jq '.items[] | {name, status, default, is
         kind: ReportTemplate
         metadata:
           name: platform.customized
-          namespace: service-inspection
+          namespace: service-platform-inspection
   ```
 
 - **替换 `customized` 为本环境版本**：清单的辅助 ConfigMap 在清单构建完时已丢弃，overlay 要自带一个，再用 `replacements` 填入：
@@ -899,6 +905,6 @@ curl -sH "$AUTH" "$REPORT/templates" | jq '.items[] | {name, status, default, is
 | `... has more than 5000 items` | `table.rows`、`forEach` 或 `product()` 元素超过上限 | 为表格添加 `limit`（如 `limit: 200`），或在表达式中先过滤、聚合。 |
 | 某块区域渲染为错误积木 | 过滤器参数不合法（如 `datetime` 格式无效、`percent` 精度 > 100）、类型不匹配或表达式耗尽 fuel | 查看错误积木中的 `path`（如 `blocks[2].blocks[0]`）和 `message`，结合 `POST /previews` 定位修正。 |
 | `GET /templates` 中状态为 `stale` 或 `failed` | 通过 `kubectl`/Helm 写入了不合法的 YAML 或表达式 | 查看该条目的 `issues` 字段修复后重新 apply；推荐先用 `POST /previews` 校验再部署。 |
-| 写接口返回 `409 Conflict` | 尝试修改内置 `generic`、名称已被占用、乐观锁 `version` 过期，或服务运行在本地目录模式 | 确认模板名未冲突；先 `GET /templates/{name}` 获取最新 `version`；确认集群模式开启了 `templates.watch: true`。 |
+| 写接口返回 `409 Conflict` | 尝试修改内置 `generic`、名称已被占用、乐观锁 `version` 过期、租户模板数已达上限（默认 50），或服务运行在本地目录模式 | 确认模板名未冲突；先 `GET /templates/{name}` 获取最新 `version`；确认集群模式开启了 `templates.watch: true`。 |
 | 导出 PDF 返回失败 | 巡检记录尚未结束（`phase` 非终态）、所有集群均失败无有效数据，或 `name` 超过 200 字符 | 先通过 `POST /reports` 检查 `failedClusters` 与 `task.phase`，确认至少有一个健康集群。 |
 | 通过接口修改的模板过段时间被还原 | 该模板同时由 `deploy/kustomization.yaml` 管理，重新 `kubectl apply -k` 覆盖了在线修改 | 将长期修改写入 Kustomize overlay，或把该模板从清单中移除后纯接口维护。 |

@@ -5,7 +5,7 @@ use report_template::{
     engine::Engine,
     error::{Error, Result},
     pdf::PdfClient,
-    server::{AppState, DELIVERY_TIMEOUT, router},
+    server::{AppState, DELIVERY_TIMEOUT, TenantRoutes, router},
     template::{
         crd::is_valid_name,
         registry::{CustomSource, Registry, watch},
@@ -23,6 +23,14 @@ async fn main() -> Result<()> {
         .init();
     let config = Config::load()?;
     let base_path = config.server.base_path()?.to_owned();
+    let tenants = if config.tenant_templates.enabled {
+        Some(TenantRoutes {
+            service: config.tenant_templates.service()?.to_owned(),
+            max_templates: config.tenant_templates.max_per_tenant,
+        })
+    } else {
+        None
+    };
 
     let engine = Arc::new(Engine::new(config.render.limits()));
     let registry = Arc::new(Registry::new(engine.clone(), config.templates.max_bytes)?);
@@ -57,13 +65,20 @@ async fn main() -> Result<()> {
         pdf: Arc::new(pdf),
         store,
         delivery_timeout: DELIVERY_TIMEOUT,
+        tenants,
     };
 
     let address = format!("{}:{}", config.server.host, config.server.port);
     let listener = tokio::net::TcpListener::bind(&address)
         .await
         .map_err(|error| Error::internal(format!("cannot listen on {address}: {error}")))?;
-    tracing::info!(%address, %base_path, pdf = %config.pdf.url, "inspection report server is listening");
+    tracing::info!(
+        %address,
+        %base_path,
+        pdf = %config.pdf.url,
+        tenants = config.tenant_templates.enabled,
+        "inspection report server is listening"
+    );
     axum::serve(
         listener,
         router(state, &base_path, config.server.max_body_bytes),
@@ -90,12 +105,11 @@ fn read_dir_templates(dir: &std::path::Path) -> Result<Vec<CustomSource>> {
             tracing::warn!(path = %path.display(), "no template can have the file's name; skipped");
             continue;
         }
-        items.push(CustomSource {
-            name: name.to_owned(),
-            source: std::fs::read_to_string(&path).ok(),
-            version: "file".to_owned(),
-            ..CustomSource::default()
-        });
+        items.push(CustomSource::platform(
+            name,
+            std::fs::read_to_string(&path).ok(),
+            "file",
+        ));
     }
     Ok(items)
 }

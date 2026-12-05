@@ -37,6 +37,22 @@ pub enum Error {
     #[snafu(display("report template {name} has changed; reload it and try again"))]
     TemplateConflict { name: String },
 
+    /// Someone else changed the default pointer since it was read.
+    #[snafu(display("the default report template has changed; reload it and try again"))]
+    DefaultConflict,
+
+    /// A tenant has as many templates as it may.
+    #[snafu(display("tenant {tenant} already has {limit} report templates"))]
+    TemplateQuota { tenant: String, limit: usize },
+
+    #[snafu(display("tenant {tenant} not found"))]
+    TenantNotFound { tenant: String },
+
+    /// A tenant route was asked about a record of another tenant, or of
+    /// none.
+    #[snafu(display("inspection record {name} does not belong to tenant {tenant}"))]
+    OtherTenant { name: String, tenant: String },
+
     /// The server has nowhere to write templates, as when it reads them
     /// from a directory.
     #[snafu(display("this server does not store report templates"))]
@@ -95,10 +111,13 @@ impl Error {
             Error::InvalidRequest { status, .. } => {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_REQUEST)
             }
-            Error::TemplateNotFound { .. } => StatusCode::NOT_FOUND,
+            Error::TemplateNotFound { .. } | Error::TenantNotFound { .. } => StatusCode::NOT_FOUND,
+            Error::OtherTenant { .. } => StatusCode::FORBIDDEN,
             Error::TemplateReadOnly { .. }
             | Error::TemplateExists { .. }
             | Error::TemplateConflict { .. }
+            | Error::DefaultConflict
+            | Error::TemplateQuota { .. }
             | Error::NoTemplateStore
             | Error::NotFinished { .. }
             | Error::NothingToExport { .. } => StatusCode::CONFLICT,

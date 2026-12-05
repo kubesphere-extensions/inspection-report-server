@@ -11,6 +11,9 @@ use serde_json::Value;
 /// Label KubeEye puts on a record naming its inspection task; the console
 /// reads it when the record has no `spec.plan`.
 pub const PLAN_NAME_LABEL: &str = "kubeeye.kubesphere.io/plan-name";
+/// Label of the tenant a cluster inspection task belongs to; tenant routes
+/// take only records of their tenant.
+pub const TENANT_LABEL: &str = "inspection.nexus.kubesphere.io/tenant";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]

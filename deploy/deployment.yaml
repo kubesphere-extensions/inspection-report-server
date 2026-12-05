@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: inspection-report-server
-  namespace: service-inspection
+  namespace: service-cluster-inspection
 spec:
   replicas: 1
   selector:
@@ -27,6 +27,15 @@ spec:
           env:
             - name: RUST_LOG
               value: info
+            # The group apiservice.yaml registers; platform inspection's is
+            # the default, /kapis/platform-inspection-report.nexus.kubesphere.io/v1alpha1.
+            - name: APP_SERVER__BASE_PATH
+              value: /kapis/cluster-inspection-report.nexus.kubesphere.io/v1alpha1
+            # Tenant routes and tenant templates, which only cluster
+            # inspection has; the tenant routes name the Nexus service
+            # cluster-inspection (APP_TENANT_TEMPLATES__SERVICE).
+            - name: APP_TENANT_TEMPLATES__ENABLED
+              value: "true"
             # Exports go to the PDF renderer Nexus deploys; this is the
             # default, written out to show where to change it.
             - name: APP_PDF__URL

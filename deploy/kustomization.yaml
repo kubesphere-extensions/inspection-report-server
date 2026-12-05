@@ -1,5 +1,6 @@
-# Deploys the report server into the namespace of the inspection service
-# and registers it with Nexus. Apply the CRDs first, then the rest, and
+# Deploys the report server of cluster inspection into its namespace and
+# registers it with Nexus, with tenant routes and tenant templates.
+# Platform inspection's differs as README.md lists. Apply the CRDs first, then the rest, and
 # mark the APIService available as README.md describes:
 #
 #   kubectl apply -f deploy/crds/
@@ -7,7 +8,7 @@
 #
 # The CRDs are listed here too, so `kubectl apply -k` keeps them current.
 #
-# Namespaced objects name service-inspection themselves: kustomize's
+# Namespaced objects name service-cluster-inspection themselves: kustomize's
 # namespace field would also stamp it on the cluster-scoped Nexus objects,
 # and the APIService URL names it anyway.
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -15,7 +16,7 @@ kind: Kustomization
 labels:
   - pairs:
       app.kubernetes.io/name: inspection-report-server
-      app.kubernetes.io/part-of: inspection
+      app.kubernetes.io/part-of: cluster-inspection
     includeSelectors: false
 resources:
   - crds/reporttemplates.yaml
@@ -25,7 +26,7 @@ resources:
   - deployment.yaml
   - networkpolicy.yaml
   - apiservice.yaml
-  - entry.yaml
+  - roletemplates.yaml
   - templates.yaml
 # Platform templates beyond the built-in generic one: templates.yaml holds
 # their objects and templates/ their sources, which the replacements below
@@ -34,7 +35,7 @@ resources:
 # when none loads. Applying again overwrites changes made through the API.
 configMapGenerator:
   - name: report-template-sources
-    namespace: service-inspection
+    namespace: service-cluster-inspection
     files:
       - customized=templates/customized.yaml
     options:
