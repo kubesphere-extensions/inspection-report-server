@@ -4,18 +4,27 @@
 server:
   host: 0.0.0.0
   port: 8080
-  # API path prefix; Nexus forwards the APIService path unchanged.
-  base_path: /kapis/inspection-report.nexus.kubesphere.io/v1alpha1
+  # API path prefix; Nexus forwards the APIService path unchanged. Cluster
+  # inspection's is /kapis/cluster-inspection-report.nexus.kubesphere.io/v1alpha1.
+  base_path: /kapis/platform-inspection-report.nexus.kubesphere.io/v1alpha1
   # Largest request body; it carries the results of every cluster.
   max_body_bytes: 33554432
 templates:
-  # Watch ReportTemplate objects and the ReportTemplateDefault pointer.
+  # Watch ReportTemplate objects and the ReportTemplateDefault pointers.
   watch: true
   # Defaults to the namespace of the service account.
   # namespace: kubesphere-system
   # For local development, read platform templates from *.yaml files instead.
   # dir: ./examples/templates
   max_bytes: 1048576
+# Tenant routes and tenant templates, which only cluster inspection has.
+tenant_templates:
+  # Also serve the API under {base_path}/tenants/{tenant}/services/{service}.
+  enabled: false
+  # The Nexus service in tenant routes.
+  service: cluster-inspection
+  # Templates each tenant may have.
+  max_per_tenant: 50
 render:
   timeout_seconds: 5
   fuel: 200000

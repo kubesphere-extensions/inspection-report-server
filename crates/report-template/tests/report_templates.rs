@@ -126,6 +126,11 @@ fn render(name: &str, scope: Scope) -> ReportDocument {
         template_ref: TemplateRef {
             name: name.into(),
             builtin,
+            scope: if builtin {
+                report_document::TemplateScope::Builtin
+            } else {
+                report_document::TemplateScope::Platform
+            },
         },
         context: &context,
         notices: Vec::new(),
@@ -315,8 +320,8 @@ fn the_example_template_loads_and_renders() {
     let object: report_template::template::crd::ReportTemplate =
         serde_yaml::from_str(include_str!("../../../examples/report-template.yaml")).unwrap();
     assert_eq!(
-        report_template::template::crd::platform_name(object.metadata.name.as_deref().unwrap()),
-        Some("node-load")
+        report_template::template::crd::Scope::of_object(object.metadata.name.as_deref().unwrap()),
+        Some((report_template::template::crd::Scope::Platform, "node-load"))
     );
     let template = parse(&object.spec.source, 1 << 20).unwrap();
     let engine = Engine::new(Limits::default());

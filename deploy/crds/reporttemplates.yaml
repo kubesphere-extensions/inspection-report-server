@@ -15,12 +15,13 @@ spec:
   - name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: 'A report template. The object name gives its scope and name: platform.<name> is the platform template <name>.'
+        description: 'A report template. The object name gives its scope and name: platform.<name> is the platform template <name>, tenant.<tenant>.<name> the template <name> of a tenant.'
         properties:
           spec:
             description: |-
               A report template. The object name gives its scope and name:
-              `platform.<name>` is the platform template `<name>`.
+              `platform.<name>` is the platform template `<name>` and
+              `tenant.<tenant>.<name>` the template `<name>` of tenant `<tenant>`.
             properties:
               source:
                 description: |-

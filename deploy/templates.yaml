@@ -5,6 +5,6 @@ apiVersion: inspection-report.nexus.kubesphere.io/v1alpha1
 kind: ReportTemplate
 metadata:
   name: platform.customized
-  namespace: service-inspection
+  namespace: service-cluster-inspection
 spec:
   source: ""

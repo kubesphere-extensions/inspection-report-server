@@ -146,6 +146,44 @@
         }
       },
       "type": "object"
+    },
+    "TemplateScope": {
+      "description": "Where a template comes from.",
+      "oneOf": [
+        {
+          "const": "builtin",
+          "description": "Compiled into the template service, such as `generic`.",
+          "type": "string"
+        },
+        {
+          "const": "platform",
+          "description": "Shared by every tenant of the inspection service.",
+          "type": "string"
+        },
+        {
+          "const": "tenant",
+          "description": "Of the tenant whose route the request came through.",
+          "type": "string"
+        }
+      ]
+    },
+    "TemplateSelector": {
+      "additionalProperties": false,
+      "description": "A template by scope and name; names are unique only within a scope.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/TemplateScope",
+          "description": "`builtin`, `platform`, or `tenant` for the tenant's own templates,\nwhich only tenant routes have."
+        }
+      },
+      "required": [
+        "scope",
+        "name"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -187,11 +225,15 @@
       "description": "The record (`GET .../tasks/{task}`)."
     },
     "template": {
-      "description": "Template to render with; the platform default when unset.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TemplateSelector"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Template to render with; the default of the route when unset: the\ntenant's, then the platform's, then `generic`."
     },
     "tz": {
       "description": "Time zone of times in the report, such as `+08:00`; UTC by default.",

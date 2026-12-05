@@ -1,0 +1,55 @@
+# What tenant members may do with reports on their tenant's routes,
+# /kapis/cluster-inspection-report.nexus.kubesphere.io/v1alpha1/tenants/{tenant}/services/cluster-inspection/...,
+# which Nexus authorizes by the member's tenant roles. Nexus names the
+# resource by the first path segment after the service and the verb by the
+# method: POST /reports and /reports/export create reports, PUT and DELETE
+# /default-template update and delete default-template.
+#
+# The platform routes, without /tenants/..., have no role here: only roles
+# that grant everything, such as platform administrators', reach them.
+#
+# Every tenant member has all of it: tenant members use cluster inspection
+# only, and on its tenant routes they may do everything but write platform
+# templates, which they only read. aggregate-to-admin joins it to the tenant
+# administrator role; Nexus's built-in project-admin and regular roles list
+# their templates by name instead, and name this one there.
+apiVersion: iam.nexus.kubesphere.io/v1alpha1
+kind: Category
+metadata:
+  name: tenant-cluster-inspection-report
+  labels:
+    iam.nexus.kubesphere.io/scope: tenant
+spec:
+  displayName:
+    en: Inspection Reports
+    zh: 巡检报告
+---
+apiVersion: iam.nexus.kubesphere.io/v1alpha1
+kind: RoleTemplate
+metadata:
+  name: cluster-inspection-report
+  labels:
+    iam.nexus.kubesphere.io/category: tenant-cluster-inspection-report
+    iam.nexus.kubesphere.io/service-ref: cluster-inspection
+    iam.nexus.kubesphere.io/scope: tenant
+    iam.nexus.kubesphere.io/aggregate-to-admin: ""
+spec:
+  displayName:
+    en: Inspection Reports and Templates
+    zh: 巡检报告与模板
+  description:
+    en: View and export the tenant's inspection reports; create, edit, preview and delete its report templates and set its default template.
+    zh: 查看并导出租户的巡检报告；新建、编辑、预览与删除租户的报告模板，设置租户默认模板。
+  rules:
+    - apiGroups: ["cluster-inspection-report.nexus.kubesphere.io"]
+      resources: ["reports", "contexts", "previews"]
+      verbs: ["create"]
+    - apiGroups: ["cluster-inspection-report.nexus.kubesphere.io"]
+      resources: ["templates"]
+      verbs: ["get", "list", "create", "update", "delete"]
+    - apiGroups: ["cluster-inspection-report.nexus.kubesphere.io"]
+      resources: ["platform-templates"]
+      verbs: ["get"]
+    - apiGroups: ["cluster-inspection-report.nexus.kubesphere.io"]
+      resources: ["default-template"]
+      verbs: ["update", "delete"]

@@ -22,14 +22,15 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: The default template of a scope. The object named platform points at the platform default.
+        description: The default template of a scope. The object named platform points at the platform default, tenant.<tenant> at a tenant's.
         properties:
           spec:
             description: |-
               The default template of a scope, which reports use when they name none.
-              The object named `platform` points at the platform default; with none,
-              or when the template it names is gone or does not load, reports use the
-              built-in `generic`.
+              The object named `platform` points at the platform default and
+              `tenant.<tenant>` at a tenant's. With none, or when the template it
+              names is gone or does not load, a tenant's reports use the platform
+              default, and the platform's the built-in `generic`.
             properties:
               template:
                 description: A template by scope and name.
@@ -38,7 +39,8 @@ spec:
                     type: string
                   scope:
                     description: |-
-                      `builtin` or `platform`. A string rather than an enum, so that
+                      `builtin`, `platform` or, for a tenant's default, `tenant`: one of
+                      the tenant's own templates. A string rather than an enum, so that
                       installed CRDs take scopes added later.
                     type: string
                 required:

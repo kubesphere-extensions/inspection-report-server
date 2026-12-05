@@ -375,12 +375,19 @@
       "description": "A cell or a part of a line; an alert stands out from the text around it."
     },
     "TemplateRef": {
+      "description": "The template a report was rendered with.",
       "properties": {
         "builtin": {
+          "description": "Whether it is built in, the same as `scope` being `builtin`.",
           "type": "boolean"
         },
         "name": {
           "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/TemplateScope",
+          "default": "platform",
+          "description": "Where it comes from; names are unique only within a scope. Documents\nof template services from before scopes lack it, which reads as\n`platform`."
         }
       },
       "required": [
@@ -388,6 +395,26 @@
         "builtin"
       ],
       "type": "object"
+    },
+    "TemplateScope": {
+      "description": "Where a template comes from.",
+      "oneOf": [
+        {
+          "const": "builtin",
+          "description": "Compiled into the template service, such as `generic`.",
+          "type": "string"
+        },
+        {
+          "const": "platform",
+          "description": "Shared by every tenant of the inspection service.",
+          "type": "string"
+        },
+        {
+          "const": "tenant",
+          "description": "Of the tenant whose route the request came through.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

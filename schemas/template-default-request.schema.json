@@ -1,16 +1,42 @@
 {
+  "$defs": {
+    "TemplateScope": {
+      "description": "Where a template comes from.",
+      "oneOf": [
+        {
+          "const": "builtin",
+          "description": "Compiled into the template service, such as `generic`.",
+          "type": "string"
+        },
+        {
+          "const": "platform",
+          "description": "Shared by every tenant of the inspection service.",
+          "type": "string"
+        },
+        {
+          "const": "tenant",
+          "description": "Of the tenant whose route the request came through.",
+          "type": "string"
+        }
+      ]
+    }
+  },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Body of `PUT /default-template`.",
+  "description": "A template by scope and name; names are unique only within a scope.",
   "properties": {
     "name": {
-      "description": "The template reports use when they name none: a platform template\nthat loads, or the built-in `generic`.",
       "type": "string"
+    },
+    "scope": {
+      "$ref": "#/$defs/TemplateScope",
+      "description": "`builtin`, `platform`, or `tenant` for the tenant's own templates,\nwhich only tenant routes have."
     }
   },
   "required": [
+    "scope",
     "name"
   ],
-  "title": "DefaultTemplateBody",
+  "title": "TemplateSelector",
   "type": "object"
 }

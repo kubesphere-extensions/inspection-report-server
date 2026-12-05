@@ -1,18 +1,19 @@
-# The server reads the report templates and the default template pointer
+# The server reads the report templates and the default template pointers
 # in its own namespace, and writes them for the template and default
-# template endpoints. networkpolicy.yaml keeps every caller but Nexus from
-# borrowing this account.
+# template endpoints. It reads Nexus tenants to make each tenant own its
+# templates, so deleting a tenant deletes them. networkpolicy.yaml keeps
+# every caller but Nexus from borrowing this account.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: inspection-report-server
-  namespace: service-inspection
+  namespace: service-cluster-inspection
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: inspection-report-server
-  namespace: service-inspection
+  namespace: service-cluster-inspection
 rules:
   - apiGroups: ["inspection-report.nexus.kubesphere.io"]
     resources: ["reporttemplates", "reporttemplatedefaults"]
@@ -22,7 +23,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: inspection-report-server
-  namespace: service-inspection
+  namespace: service-cluster-inspection
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -30,4 +31,26 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: inspection-report-server
-    namespace: service-inspection
+    namespace: service-cluster-inspection
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cluster-inspection-report-server
+rules:
+  - apiGroups: ["tenant.nexus.kubesphere.io"]
+    resources: ["tenants"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cluster-inspection-report-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-inspection-report-server
+subjects:
+  - kind: ServiceAccount
+    name: inspection-report-server
+    namespace: service-cluster-inspection

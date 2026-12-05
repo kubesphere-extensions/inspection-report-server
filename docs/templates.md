@@ -6,14 +6,14 @@
 
 ## 部署
 
-平台模板存为报告服务所在命名空间的 `ReportTemplate` 对象（CRD 见 [`deploy/crds/`](../deploy/crds/)），对象名为 `platform.<模板名>`，模板内容在 `spec.source`。模板名为 1 至 63 个小写字母、数字或 `-`，以字母或数字开头和结尾。示例见 [`examples/report-template.yaml`](../examples/report-template.yaml)。可以用 kubectl/Helm 直接维护这些对象，也可以调用报告服务的模板写接口（见下文「通过接口维护」）。
+平台巡检与集群巡检各带一份报告服务，各有自己的平台模板。平台模板存为报告服务所在命名空间的 `ReportTemplate` 对象（CRD 见 [`deploy/crds/`](../deploy/crds/)），对象名为 `platform.<模板名>`，模板内容在 `spec.source`。集群巡检另有租户模板，见下文「租户模板」。模板名为 1 至 63 个小写字母、数字或 `-`，以字母或数字开头和结尾。示例见 [`examples/report-template.yaml`](../examples/report-template.yaml)。可以用 kubectl/Helm 直接维护这些对象，也可以调用报告服务的模板写接口（见下文「通过接口维护」）。
 
 - `kubectl apply` 或 Helm 更新后，报告服务通过 watch 在数秒内生效，不需要重启。
-- 平台默认模板由指针对象 `ReportTemplateDefault/platform` 指定，`spec.template` 为 `{scope: platform, name: <模板名>}` 或 `{scope: builtin, name: generic}`；没有指针，或指向的模板已删除、无法加载时，使用内置 `generic`。通常调用 `PUT /default-template` 设置（见下文「通过接口维护」）。
-- `generic` 是内置模板名，同名的平台模板会被忽略。它编译进镜像，始终可用：没有平台模板、平台模板从未成功加载，或本地不连接 Kubernetes 启动时，报告仍可用它生成。
+- 平台默认模板由指针对象 `ReportTemplateDefault/platform` 指定，`spec.template` 为 `{scope: platform, name: <模板名>}` 或 `{scope: builtin, name: generic}`；没有指针，或指向的模板已删除、无法加载时，使用内置 `generic`。租户默认模板优先于它，见下文「租户模板」。通常调用 `PUT /default-template` 设置（见下文「通过接口维护」）。
+- `generic` 是内置模板名，同名的平台模板与租户模板会被忽略。它编译进镜像，始终可用：没有平台模板、平台模板从未成功加载，或本地不连接 Kubernetes 启动时，报告仍可用它生成。
 - `customized`（依赖 cmft 规则组）不内置，是随部署清单下发的平台模板，见下文「随部署下发」。
-- 模板加载失败时保留上一个可用版本继续渲染，`GET /kapis/inspection-report.nexus.kubesphere.io/v1alpha1/templates` 中该模板状态为 `stale` 并列出问题；从未成功加载的模板状态为 `failed`。
-- 报告请求以 `template` 字段选择模板，未指定时使用平台默认模板；控制台负责记录巡检任务选用的模板并在请求中带上。
+- 模板加载失败时保留上一个可用版本继续渲染，`GET /templates` 中该模板状态为 `stale` 并列出问题；从未成功加载的模板状态为 `failed`。
+- 报告请求以 `template: {scope, name}` 选择模板（`scope` 为 `builtin`、`platform` 或 `tenant`），未指定时使用默认模板；控制台负责记录巡检任务选用的模板并在请求中带上。
 
 ### 随部署下发
 
@@ -27,7 +27,7 @@
 
 ### 通过接口维护
 
-写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限，设置默认模板需要 `default-template` 的 `update` 权限（默认都只有 `global-admin`），请求体的 JSON Schema 见 `schemas/template-*-request.schema.json`。保存前做与预览相同的校验（YAML 结构与表达式语法），不合法时返回 400 与 `issues`，不会写入。变量沿用下文「调试」一节：
+写接口需要 Nexus 授予 `templates` 的 `create`、`update`、`delete` 权限，设置与取消默认模板需要 `default-template` 的 `update`、`delete` 权限（平台路由只有 `global-admin` 这类拥有全部权限的角色，租户路由见下文「租户模板」），请求体的 JSON Schema 见 `schemas/template-*-request.schema.json`。保存前做与预览相同的校验（YAML 结构与表达式语法），不合法时返回 400 与 `issues`，不会写入。变量沿用下文「调试」一节：
 
 ```bash
 # 新建：name 只能用 1 至 63 个小写字母、数字和 -，返回 201
@@ -38,8 +38,10 @@ jq -n --rawfile s template.yaml --arg v "$VERSION" '{source: $s, version: $v}' |
   curl -sH "$AUTH" -H 'Content-Type: application/json' -X PUT "$REPORT/templates/node-load" -d @-
 # 删除，返回 204
 curl -sH "$AUTH" -X DELETE "$REPORT/templates/node-load"
-# 设为平台默认模板，返回 204；name 为 generic 时回退到内置模板
-curl -sH "$AUTH" -H 'Content-Type: application/json' -X PUT "$REPORT/default-template" -d '{"name": "node-load"}'
+# 设为平台默认模板，返回 204；指定 {"scope": "builtin", "name": "generic"} 时用内置模板
+curl -sH "$AUTH" -H 'Content-Type: application/json' -X PUT "$REPORT/default-template" -d '{"scope": "platform", "name": "node-load"}'
+# 取消平台默认模板，返回 204，报告回退到 generic
+curl -sH "$AUTH" -X DELETE "$REPORT/default-template"
 ```
 
 - 返回 201、200、204 时，报告服务的模板表已包含本次写入，随后的报告请求可直接使用；若期间有人做了更晚的修改，以更晚的为准。
@@ -50,13 +52,33 @@ curl -sH "$AUTH" -H 'Content-Type: application/json' -X PUT "$REPORT/default-tem
 - 删除不检查巡检任务是否引用该模板；之后指定该模板的报告请求返回 404。删除的若是默认模板，指针保留，报告回退到 `generic`，直到重新设置默认模板或同名模板再次创建。
 - 设置默认模板只改写指针，不改动任何模板。指定的模板须已在模板列表中且能渲染（`ready` 或 `stale`），否则返回 404。返回 204 时随后未指定模板的报告请求即使用新的默认模板，watch 未及时同步时返回 202。`GET /templates` 的 `defaultTemplate` 是指针本身（含设置者 `updatedBy`），条目的 `default` 标出实际生效的模板，两者不同说明指针指向的模板已删除或无法加载。
 
+### 租户模板
+
+集群巡检的报告服务打开了租户路由：同一组接口挂在 `$REPORT/tenants/<租户>/services/cluster-inspection` 下（`$REPORT` 为集群巡检的 `/kapis/cluster-inspection-report.nexus.kubesphere.io/v1alpha1`），由 Nexus 按成员在该租户的角色鉴权。租户管理员与租户成员默认拥有这些权限（RoleTemplate `cluster-inspection-report`），平台模板对他们只读；平台管理员可以访问平台路由与所有租户路由。
+
+- 租户模板存为 `ReportTemplate/tenant.<租户>.<模板名>`，只对本租户可见，随租户删除；模板名只在本租户内唯一，可以与平台模板同名。每个租户最多 50 个（`tenant_templates.max_per_tenant`），超出时新建返回 409。
+- 租户路由的 `GET /templates` 列出内置、平台与本租户模板，条目的 `scope` 区分三者；`GET`、`PUT`、`DELETE /templates/{name}` 与 `POST /templates` 只作用于本租户模板。平台模板对租户只读，以 `GET /platform-templates/{name}` 读取后可复制为租户模板。
+- 报告请求以 `{"scope": "tenant", "name": ...}` 指定本租户模板，以 `platform`、`builtin` 指定平台与内置模板。租户路由只接受本租户的记录（巡检任务标签 `inspection.nexus.kubesphere.io/tenant` 等于路径中的租户），否则返回 403。
+- 租户默认模板由指针 `ReportTemplateDefault/tenant.<租户>` 指定，可指向本租户、平台或内置模板。报告依次使用租户默认模板、平台默认模板与 `generic`；`DELETE /default-template` 取消租户默认模板，回到平台默认模板。
+
+```bash
+TENANT=$REPORT/tenants/<租户>/services/cluster-inspection
+# 复制平台模板 customized 为租户模板 my-report
+curl -sH "$AUTH" "$TENANT/platform-templates/customized" |
+  jq '{name: "my-report", source: .source}' |
+  curl -sH "$AUTH" -H 'Content-Type: application/json' -X POST "$TENANT/templates" -d @-
+# 设为租户默认模板
+curl -sH "$AUTH" -H 'Content-Type: application/json' -X PUT "$TENANT/default-template" -d '{"scope": "tenant", "name": "my-report"}'
+```
+
 ## 调试
 
 报告服务不读取巡检数据，调试时先从 Nexus 巡检 API 取出一条记录的原始数据，再提交给报告服务。`$NEXUS` 为 Nexus 地址，`$TOKEN` 为可读取该记录的用户 token：
 
 ```bash
 INSPECTION=$NEXUS/kapis/inspection.nexus.kubesphere.io/v1alpha1/services/inspection
-REPORT=$NEXUS/kapis/inspection-report.nexus.kubesphere.io/v1alpha1
+# 集群巡检为 cluster-inspection-report.nexus.kubesphere.io，租户路由再加 /tenants/<租户>/services/cluster-inspection
+REPORT=$NEXUS/kapis/platform-inspection-report.nexus.kubesphere.io/v1alpha1
 AUTH="Authorization: Bearer $TOKEN"
 curl -sH "$AUTH" "$INSPECTION/tasks/<record>?scope=platform" > task.json
 curl -sH "$AUTH" "$INSPECTION/plans/<plan>?scope=platform" > plan.json

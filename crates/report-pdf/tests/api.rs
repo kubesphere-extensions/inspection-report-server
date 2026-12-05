@@ -47,6 +47,7 @@ fn document() -> ReportDocument {
         template: TemplateRef {
             name: "generic".into(),
             builtin: true,
+            scope: report_document::TemplateScope::Builtin,
         },
         pdf: PdfOptions {
             paper: "a4".into(),
