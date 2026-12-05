@@ -1,12 +1,17 @@
 //! The report document: what the console renders and what the PDF is built
 //! from. Its JSON Schema (`schemas/report-document.schema.json`) is the
-//! contract with the console.
+//! contract with the console and the PDF renderer.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Version of the report document contract. Bump it on breaking changes.
 pub const REPORT_DOCUMENT_VERSION: u32 = 1;
+
+/// Versions the PDF renderer accepts: the current one and, once there is
+/// one, the one before, so a template service one release behind still
+/// exports.
+pub const SUPPORTED_DOCUMENT_VERSIONS: &[u32] = &[REPORT_DOCUMENT_VERSION];
 
 /// Code of the notice of a render that ran out of time and left content out.
 pub const RENDER_TIMEOUT_NOTICE: &str = "renderTimeout";

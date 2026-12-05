@@ -13,7 +13,9 @@ permissions:
 
 env:
   REGISTRY: hub.kubesphere.com.cn
+  # The template service and the PDF renderer, built from one Dockerfile.
   IMAGE_NAME: kubesphere/inspection-report-server
+  PDF_IMAGE_NAME: kubesphere/report-pdf
   # Only main and v* tags publish, whether pushed or run by hand; a manual
   # run on any other ref only builds. Keep merge.if in sync.
   PUBLISH: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
@@ -55,7 +57,8 @@ jobs:
           password: ${{ secrets.KUBESPHERE_HUB_PASSWORD }}
 
       # Pushed by digest only; the merge job tags the multi-arch manifests.
-      # production builds every stage, so its cache covers debug as well.
+      # production caches the shared builder stage the others reuse; pdf
+      # caches the font stages of its own.
       - name: Build production image
         id: production
         uses: docker/build-push-action@v7
@@ -77,15 +80,45 @@ jobs:
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
           cache-from: type=gha,scope=image-${{ matrix.arch }}
 
+      - name: Build PDF renderer image
+        id: pdf
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: pdf
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.PDF_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
+          cache-from: |
+            type=gha,scope=image-${{ matrix.arch }}
+            type=gha,scope=pdf-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=pdf-${{ matrix.arch }}
+
+      - name: Build PDF renderer debug image
+        id: pdf-debug
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: pdf-debug
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.PDF_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
+          cache-from: |
+            type=gha,scope=image-${{ matrix.arch }}
+            type=gha,scope=pdf-${{ matrix.arch }}
+
+      # Named <image>-<variant>-<arch>; the merge job reads them by prefix.
       - name: Export digests
         if: env.PUBLISH == 'true'
         env:
           PRODUCTION: ${{ steps.production.outputs.digest }}
           DEBUG: ${{ steps.debug.outputs.digest }}
+          PDF: ${{ steps.pdf.outputs.digest }}
+          PDF_DEBUG: ${{ steps.pdf-debug.outputs.digest }}
         run: |
           mkdir -p digests
-          printf '%s\n' "$PRODUCTION" > "digests/production-${{ matrix.arch }}"
-          printf '%s\n' "$DEBUG" > "digests/debug-${{ matrix.arch }}"
+          printf '%s\n' "$PRODUCTION" > "digests/server-production-${{ matrix.arch }}"
+          printf '%s\n' "$DEBUG" > "digests/server-debug-${{ matrix.arch }}"
+          printf '%s\n' "$PDF" > "digests/pdf-production-${{ matrix.arch }}"
+          printf '%s\n' "$PDF_DEBUG" > "digests/pdf-debug-${{ matrix.arch }}"
 
       - name: Upload digests
         if: env.PUBLISH == 'true'
@@ -97,7 +130,7 @@ jobs:
           retention-days: 1
 
   merge:
-    name: Publish ${{ matrix.variant }} manifest
+    name: Publish ${{ matrix.image }} ${{ matrix.variant }} manifest
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
@@ -105,10 +138,22 @@ jobs:
     strategy:
       matrix:
         include:
-          - variant: production
+          - image: server
+            variant: production
             suffix: ""
-          - variant: debug
+          - image: server
+            variant: debug
             suffix: -debug
+          - image: pdf
+            variant: production
+            suffix: ""
+          - image: pdf
+            variant: debug
+            suffix: -debug
+    # Job env cannot read the workflow's env; keep in sync with IMAGE_NAME
+    # and PDF_IMAGE_NAME.
+    env:
+      IMAGE: ${{ matrix.image == 'pdf' && 'kubesphere/report-pdf' || 'kubesphere/inspection-report-server' }}
     steps:
       - name: Download digests
         uses: actions/download-artifact@v8
@@ -134,7 +179,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE }}
           flavor: |
             suffix=${{ matrix.suffix }},onlatest=true
           tags: |
@@ -146,7 +191,7 @@ jobs:
       - name: Create and push manifest
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
-          VARIANT: ${{ matrix.variant }}
+          VARIANT: ${{ matrix.image }}-${{ matrix.variant }}
         run: |
           set -euo pipefail
           tag_args=()
@@ -158,7 +203,7 @@ jobs:
             exit 1
           fi
           # One digest per architecture the build matrix produced.
-          image="${REGISTRY}/${IMAGE_NAME}"
+          image="${REGISTRY}/${IMAGE}"
           sources=()
           for digest in "digests/${VARIANT}"-*; do
             if [ -f "$digest" ]; then sources+=("${image}@$(cat "$digest")"); fi
@@ -172,4 +217,4 @@ jobs:
       - name: Inspect image
         env:
           VERSION: ${{ steps.meta.outputs.version }}
-        run: docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:${VERSION}"
+        run: docker buildx imagetools inspect "${REGISTRY}/${IMAGE}:${VERSION}"

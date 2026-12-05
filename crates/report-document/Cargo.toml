@@ -1,0 +1,11 @@
+[package]
+name = "report-document"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64.workspace = true
+image.workspace = true
+schemars.workspace = true
+serde.workspace = true
+usvg.workspace = true

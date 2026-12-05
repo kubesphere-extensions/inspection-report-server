@@ -6,9 +6,9 @@
 //! the KubeEye `customized` view of the same results, worked out by hand.
 //! Real records still need to be collected as fixtures; see the design doc.
 
-use inspection_report_server::{
+use report_document::{ReportBlock, ReportDocument, ReportText, TemplateRef};
+use report_template::{
     context::{ContextInput, build},
-    document::{ReportBlock, ReportDocument, ReportText, TemplateRef},
     engine::{Engine, Limits, RenderInput},
     record::{ClusterResultDto, ObjectMeta, Scope, TaskDto, TaskSpec, TaskStatus},
     template::{BUILTIN_TEMPLATES, is_builtin_name, parse},
@@ -73,7 +73,7 @@ fn host_result() -> Value {
 /// Templates deployed as ConfigMaps rather than compiled in.
 const DEPLOYED_TEMPLATES: [(&str, &str); 1] = [(
     "customized",
-    include_str!("../deploy/templates/customized.yaml"),
+    include_str!("../../../deploy/templates/customized.yaml"),
 )];
 
 fn render(name: &str, scope: Scope) -> ReportDocument {
@@ -313,7 +313,7 @@ fn generic_lists_issues_by_type() {
 #[test]
 fn the_example_template_loads_and_renders() {
     let config_map: k8s_openapi::api::core::v1::ConfigMap =
-        serde_yaml::from_str(include_str!("../examples/template-configmap.yaml")).unwrap();
+        serde_yaml::from_str(include_str!("../../../examples/template-configmap.yaml")).unwrap();
     let source = &config_map.data.unwrap()["template.yaml"];
     let template = parse(source, 1 << 20).unwrap();
     let engine = Engine::new(Limits::default());

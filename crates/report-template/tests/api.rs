@@ -2,7 +2,8 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 
 use axum::{
@@ -12,11 +13,11 @@ use axum::{
 };
 use futures::future::BoxFuture;
 use http_body_util::BodyExt;
-use inspection_report_server::{
+use report_template::{
     config::DEFAULT_BASE_PATH,
     engine::{Engine, Limits},
     error::{Error, Result},
-    pdf::PdfRenderer,
+    pdf::PdfClient,
     record::PLAN_NAME_LABEL,
     server::{AppState, DELIVERY_TIMEOUT, router},
     template::{
@@ -28,6 +29,36 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const CUSTOM: &str = "schemaVersion: 1\ndefaultLanguage: zh\ntitle: \"Custom {{ task.name }}\"\nblocks:\n  - { kind: heading, text: \"{{ findings | length }} findings\" }\n";
+
+/// A PDF renderer serving on a port of its own for every test, on a
+/// runtime that outlives each test's.
+fn pdf_renderer_url() -> &'static str {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                sender
+                    .send(format!("http://{}", listener.local_addr().unwrap()))
+                    .unwrap();
+                let state = report_pdf::server::AppState {
+                    renderer: Arc::new(report_pdf::render::PdfRenderer::new(&[], 1 << 20)),
+                    permits: Arc::new(tokio::sync::Semaphore::new(2)),
+                };
+                axum::serve(listener, report_pdf::server::router(state, 16 << 20))
+                    .await
+                    .unwrap();
+            });
+        });
+        receiver.recv().unwrap()
+    })
+}
+
+fn pdf_client() -> Arc<PdfClient> {
+    Arc::new(PdfClient::new(pdf_renderer_url(), Duration::from_secs(30)).unwrap())
+}
 
 /// `path` under the API base path.
 fn api(path: &str) -> String {
@@ -58,7 +89,7 @@ fn app_with_store(
     let state = AppState {
         engine,
         registry,
-        pdf: Arc::new(PdfRenderer::new(&[], 1 << 20)),
+        pdf: pdf_client(),
         store,
         delivery_timeout: DELIVERY_TIMEOUT,
     };
@@ -616,6 +647,133 @@ async fn exports_finished_records_as_pdf() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// An app exporting through `pdf`.
+fn app_with_pdf(pdf: PdfClient) -> Router {
+    let engine = Arc::new(Engine::new(Limits::default()));
+    let registry = Arc::new(Registry::new(engine.clone(), 1 << 20).unwrap());
+    registry.set_ready();
+    let state = AppState {
+        engine,
+        registry,
+        pdf: Arc::new(pdf),
+        store: None,
+        delivery_timeout: DELIVERY_TIMEOUT,
+    };
+    router(state, DEFAULT_BASE_PATH, 1 << 20)
+}
+
+/// A stand-in PDF renderer that answers every request with `status` and
+/// `body`, serving on this test's runtime.
+async fn fake_pdf_renderer(status: StatusCode, body: &'static str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/pdf",
+        axum::routing::post(move || async move {
+            (status, [(header::CONTENT_TYPE, "application/json")], body)
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+async fn export_with(pdf: PdfClient) -> (StatusCode, Value) {
+    let (status, body, _) = call(
+        &app_with_pdf(pdf),
+        "POST",
+        &api("/reports/export"),
+        Some(with(record("done", "Succeeded"), json!({ "name": "x" }))),
+    )
+    .await;
+    (status, json_of(&body))
+}
+
+#[tokio::test]
+async fn exports_fail_as_unavailable_when_the_pdf_renderer_is() {
+    // Nothing listens on a port just released.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let (status, body) = export_with(PdfClient::new(&url, Duration::from_secs(5)).unwrap()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be reached")
+    );
+
+    // A renderer older than this service.
+    let url = fake_pdf_renderer(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        r#"{"code":"unsupportedVersion","message":"report document version 2 is not supported"}"#,
+    )
+    .await;
+    let (status, body) = export_with(PdfClient::new(&url, Duration::from_secs(5)).unwrap()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let message = body["message"].as_str().unwrap();
+    assert!(message.starts_with(&format!("the PDF renderer at {url}/pdf ")));
+    assert!(
+        message
+            .ends_with(" does not accept the document: report document version 2 is not supported")
+    );
+
+    // Not the renderer answering, such as a proxy.
+    let url = fake_pdf_renderer(StatusCode::BAD_GATEWAY, "upstream down").await;
+    let (status, _) = export_with(PdfClient::new(&url, Duration::from_secs(5)).unwrap()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn exports_fail_as_before_when_the_pdf_renderer_refuses_the_document() {
+    let url = fake_pdf_renderer(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        r#"{"code":"invalidDocument","message":"the logo is not a readable png image"}"#,
+    )
+    .await;
+    let (status, body) = export_with(PdfClient::new(&url, Duration::from_secs(5)).unwrap()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        body["message"],
+        "the PDF renderer refused the document: the logo is not a readable png image"
+    );
+
+    // Its own failures, a panic in a compile included, are not
+    // unavailability, and its message is passed on as it stands.
+    for (code, message, expected) in [
+        (
+            "renderFailed",
+            "cannot render the PDF: boom",
+            "cannot render the PDF: boom",
+        ),
+        (
+            "internal",
+            "rendering the PDF failed: task panicked",
+            "the PDF renderer refused the document: rendering the PDF failed: task panicked",
+        ),
+    ] {
+        let body: &'static str = Box::leak(
+            json!({ "code": code, "message": message })
+                .to_string()
+                .into_boxed_str(),
+        );
+        let url = fake_pdf_renderer(StatusCode::INTERNAL_SERVER_ERROR, body).await;
+        let (status, body) =
+            export_with(PdfClient::new(&url, Duration::from_secs(5)).unwrap()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{code}");
+        assert_eq!(body["message"], expected, "{code}");
+    }
+}
+
+#[test]
+fn takes_only_http_urls_for_the_pdf_renderer() {
+    let timeout = Duration::from_secs(1);
+    assert!(PdfClient::new("http://report-pdf.ns.svc:8080/", timeout).is_ok());
+    for url in ["https://report-pdf:8443", "report-pdf:8080", "http://", ""] {
+        assert!(PdfClient::new(url, timeout).is_err(), "{url:?}");
+    }
+}
+
 #[tokio::test]
 async fn serves_contexts_templates_and_previews() {
     let app = app();
@@ -881,7 +1039,7 @@ async fn writes_the_watch_has_not_delivered_are_accepted() {
     let state = AppState {
         engine,
         registry: registry.clone(),
-        pdf: Arc::new(PdfRenderer::new(&[], 1 << 20)),
+        pdf: pdf_client(),
         store: Some(Arc::new(MemoryStore::new(registry, Watch::Stalled))),
         delivery_timeout: std::time::Duration::from_millis(20),
     };

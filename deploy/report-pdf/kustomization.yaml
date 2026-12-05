@@ -1,0 +1,21 @@
+# The PDF renderer, deployed once with Nexus into its namespace; the
+# template services of the inspection services call it to export reports.
+# Nexus's Helm chart ships the same objects; these manifests are for
+# development and as the reference for that chart. Apply with
+# `kubectl apply -k deploy/report-pdf/`.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: kubesphere-nexus-system
+labels:
+  - pairs:
+      app.kubernetes.io/name: report-pdf
+      app.kubernetes.io/part-of: kubesphere-nexus
+    includeSelectors: false
+resources:
+  - service.yaml
+  - deployment.yaml
+  - networkpolicy.yaml
+images:
+  # Use a `-debug` tag, such as main-debug, for an image with a shell.
+  - name: hub.kubesphere.com.cn/kubesphere/report-pdf
+    newTag: main

@@ -23,11 +23,11 @@ use kube::{
     Api, Client,
     runtime::{WatchStreamExt, watcher},
 };
+use report_document::TemplateRef;
 use serde::Serialize;
 
 use super::{BUILTIN_TEMPLATES, FALLBACK_TEMPLATE, ReportTemplate, is_builtin_name, parse};
 use crate::{
-    document::TemplateRef,
     engine::Engine,
     error::{Error, Result, TemplateIssue},
 };

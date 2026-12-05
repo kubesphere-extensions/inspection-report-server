@@ -1685,41 +1685,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8fae54786f62fb2918dcfae3d568594e50eb9b5c25bf04371af6fe7516452fb"
 
 [[package]]
-name = "inspection-report-server"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "axum",
- "base64 0.23.1",
- "chrono",
- "figment",
- "futures",
- "http",
- "http-body-util",
- "image",
- "k8s-openapi",
- "kube",
- "memmap2",
- "minijinja",
- "schemars",
- "serde",
- "serde_json",
- "serde_yaml",
- "snafu",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "typst",
- "typst-as-lib",
- "typst-assets",
- "typst-layout",
- "typst-pdf",
- "usvg",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2887,6 +2852,74 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "report-document"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "image",
+ "schemars",
+ "serde",
+ "usvg",
+]
+
+[[package]]
+name = "report-pdf"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "figment",
+ "http",
+ "http-body-util",
+ "memmap2",
+ "report-document",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "typst",
+ "typst-as-lib",
+ "typst-assets",
+ "typst-layout",
+ "typst-pdf",
+]
+
+[[package]]
+name = "report-template"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "figment",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "k8s-openapi",
+ "kube",
+ "minijinja",
+ "report-document",
+ "report-pdf",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "snafu",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "resvg"

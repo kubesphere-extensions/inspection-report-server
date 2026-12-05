@@ -58,8 +58,14 @@ pub enum Error {
     #[snafu(display("rendering the report took too long"))]
     RenderTimeout,
 
-    #[snafu(display("cannot render the PDF: {message}"))]
+    /// The PDF renderer failed or refused the document; the message says
+    /// which.
+    #[snafu(display("{message}"))]
     Pdf { message: String },
+
+    /// The PDF renderer cannot be reached or does not accept the document.
+    #[snafu(display("{message}"))]
+    PdfUnavailable { message: String },
 
     #[snafu(display("cannot read the configuration: {source}"))]
     Config { source: Box<figment::Error> },
@@ -97,6 +103,7 @@ impl Error {
             | Error::NotFinished { .. }
             | Error::NothingToExport { .. } => StatusCode::CONFLICT,
             Error::RenderTimeout => StatusCode::UNPROCESSABLE_ENTITY,
+            Error::PdfUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Error::Pdf { .. } | Error::Config { .. } | Error::Internal { .. } => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }

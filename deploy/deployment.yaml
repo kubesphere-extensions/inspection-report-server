@@ -12,6 +12,8 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: inspection-report-server
+        # Lets it through the PDF renderer's NetworkPolicy to export.
+        report.nexus.kubesphere.io/pdf-client: "true"
     spec:
       serviceAccountName: inspection-report-server
       securityContext:
@@ -25,6 +27,10 @@ spec:
           env:
             - name: RUST_LOG
               value: info
+            # Exports go to the PDF renderer Nexus deploys; this is the
+            # default, written out to show where to change it.
+            - name: APP_PDF__URL
+              value: http://report-pdf.kubesphere-nexus-system.svc:8080
           ports:
             - name: http
               containerPort: 8080
@@ -47,7 +53,6 @@ spec:
               memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
-            # Fonts are memory-mapped and must not change while mapped.
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]

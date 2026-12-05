@@ -2,6 +2,13 @@
 
 KubeSphere Nexus 巡检服务的报告服务：按可配置的报告模板，把 KubeEye 巡检结果生成为巡检报告（页面使用的 `ReportDocument` 与 PDF）。修改报告内容只需更新模板配置，不改代码、不重新部署。
 
+本仓库构建两个服务（术语见 [CONTEXT.md](CONTEXT.md)，拆分的理由见 [ADR 0001](docs/adr/0001-split-at-the-report-document.md)）：
+
+- **报告模板服务**（`crates/report-template`，镜像 `inspection-report-server`）：管理报告模板，按巡检记录生成报告文档；随巡检服务部署。
+- **PDF 渲染服务**（`crates/report-pdf`，镜像 `report-pdf`）：把报告文档渲染成 PDF；随 Nexus 部署一份，导出时由报告模板服务在集群内调用。
+
+两者共用的契约在 `crates/report-document`。
+
 本服务取代 KubeEye 扩展组件中的 `kube-eye-export-server` 在 Nexus 中的用途；旧服务冻结，KSE 中的 KubeEye 扩展继续使用旧镜像。
 
 - 设计：[docs/design.md](docs/design.md)
@@ -14,8 +21,8 @@ KubeSphere Nexus 巡检服务的报告服务：按可配置的报告模板，把
 ## 开发
 
 ```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
 
@@ -25,25 +32,28 @@ cargo fmt --all
 UPDATE_SCHEMAS=1 cargo test schemas_are_current
 ```
 
-本地运行时不连接 Kubernetes，从目录读取自定义模板。内置的 `generic` 始终可用；需要 `customized` 时读取 `deploy/templates`，读取示例模板时用 `examples/templates`：
+本地运行时不连接 Kubernetes，从目录读取自定义模板。内置的 `generic` 始终可用；需要 `customized` 时读取 `deploy/templates`，读取示例模板时用 `examples/templates`。导出 PDF 需要同时运行 PDF 渲染服务，这里让它监听 8081：
 
 ```bash
-cp examples/config.yaml config.yaml
-APP_TEMPLATES__DIR=./deploy/templates cargo run
+APP_SERVER__PORT=8081 cargo run --bin report-pdf
 ```
 
-配置项见 [examples/config.yaml](examples/config.yaml)，每项都可用 `APP_` 前缀的环境变量覆盖（`__` 表示层级）。
+```bash
+APP_TEMPLATES__DIR=./deploy/templates APP_PDF__URL=http://127.0.0.1:8081 cargo run --bin inspection-report-server
+```
+
+配置项见 [examples/config.yaml](examples/config.yaml)（报告模板服务）与 [examples/report-pdf-config.yaml](examples/report-pdf-config.yaml)（PDF 渲染服务），每项都可用 `APP_` 前缀的环境变量覆盖（`__` 表示层级）。
 
 ## 接口
 
-报告服务保持独立，不调用 Nexus 巡检 API 或其他服务：控制台从 Nexus 巡检 API 读取记录（`task`）、巡检任务（`plan`，可选）与 `type=json` 的逐集群结果（`results`），原样以 JSON 请求体提交。报告服务负责模板、渲染与 PDF，不做认证与授权，由 Nexus 负责。
+报告模板服务不调用 Nexus 巡检 API：控制台从 Nexus 巡检 API 读取记录（`task`）、巡检任务（`plan`，可选）与 `type=json` 的逐集群结果（`results`），原样以 JSON 请求体提交。报告模板服务负责模板与渲染，导出时把报告文档交给 PDF 渲染服务；两者都不做认证与授权，由 Nexus 负责。
 
 接口挂在 `server.base_path` 下，默认 `/kapis/inspection-report.nexus.kubesphere.io/v1alpha1`，与注册到 Nexus 的 `APIService` 的 group/version 一致（Nexus 原样转发 `/kapis/{group}/{version}/...` 路径）。下表省略该前缀。请求体的 JSON Schema 见 [schemas/](schemas/)。
 
 | 接口                          | 请求体                                                    | 用途                                       |
 | ----------------------------- | --------------------------------------------------------- | ------------------------------------------ |
 | `POST /reports`               | `{ task, plan?, results, scope?, lang?, tz?, template? }` | 报告文档 `ReportDocument`                  |
-| `POST /reports/export`        | 同上，另加 `name`                                         | 以 `name` 为标题的 PDF                     |
+| `POST /reports/export`        | 同上，另加 `name`                                         | 以 `name` 为标题的 PDF；PDF 渲染服务不可用时 503 |
 | `POST /contexts`              | `{ task, plan?, results, scope?, lang?, tz? }`            | 数据上下文                                 |
 | `POST /previews`              | 同 `/contexts`，另加 `source`（模板 YAML）                | 用未保存的模板试算                         |
 | `GET /templates`              | -                                                         | 模板列表与状态                             |
@@ -58,14 +68,18 @@ APP_TEMPLATES__DIR=./deploy/templates cargo run
 
 模板写接口把模板写入带模板标签的 ConfigMap，返回 201、200、204 时已生效；报告服务的 watch 5 秒内未同步到本次写入时返回 202：写入已保存但尚未生效，随后的报告请求可能仍使用旧模板（或对新建的模板返回 404），同步后生效。内置模板不可修改或删除（409），模板不合法时返回 400 与 `issues`。`PUT /default-template` 把默认模板标签移到指定模板上，其他模板去掉该标签；指定 `generic` 时去掉所有该标签，回退到内置模板；指定的模板不存在或无法加载时返回 404。以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
 
+PDF 渲染服务只在集群内暴露，不注册 `APIService`：`POST /pdf` 接收 `{ name, document }`（[schemas/pdf-request.schema.json](schemas/pdf-request.schema.json)），返回 PDF；失败时返回 `{ code, message }`（[schemas/pdf-error.schema.json](schemas/pdf-error.schema.json)）。它先检查 `document.schemaVersion`，不认识的版本返回 422 与 `unsupportedVersion`，报告模板服务据此返回 503；纸张与 logo 按保存模板时的规则再检查一遍。同时编译的 PDF 数受 `render.max_concurrent` 限制，其余请求排队，报告模板服务最多等待 `pdf.timeout_seconds`（默认 60 秒）。
+
 ## 部署
+
+### 报告模板服务
 
 [deploy/](deploy/) 是 kustomize 清单，部署到巡检服务的命名空间 `service-inspection`：
 
 | 文件                              | 内容                                                                                                                                                                                      |
 | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `rbac.yaml`                       | ServiceAccount 与 Role，读写本命名空间的 ConfigMap（自定义模板）                                                                                                                          |
-| `service.yaml`、`deployment.yaml` | ClusterIP Service 与 Deployment                                                                                                                                                           |
+| `service.yaml`、`deployment.yaml` | ClusterIP Service 与 Deployment；Pod 带 `report.nexus.kubesphere.io/pdf-client: "true"` 标签，以通过 PDF 渲染服务的 NetworkPolicy                                                          |
 | `networkpolicy.yaml`              | 只允许 Nexus（`kubesphere-nexus-system` 命名空间中 `app: ks-nexus-apiserver` 的 Pod）访问 8080 端口                                                                                       |
 | `apiservice.yaml`                 | 注册到 Nexus 的 `APIService`（group `inspection-report.nexus.kubesphere.io`、version `v1alpha1`）                                                                                         |
 | `templates/`                      | 随部署下发的报告模板（目前是 `customized`），`kustomization.yaml` 为每份生成同名、带模板标签的 ConfigMap，各环境可在 overlay 中删除或替换，见[模板编写指南](docs/templates.md#随部署下发) |
@@ -85,6 +99,16 @@ kubectl patch apiservice.service.nexus.kubesphere.io inspection-report \
   --subresource=status --type=merge -p '{"status":{"state":"Available"}}'
 ```
 
+### PDF 渲染服务
+
+[deploy/report-pdf/](deploy/report-pdf/) 部署到 Nexus 的命名空间 `kubesphere-nexus-system`，是 Nexus Helm Chart 中同名对象的参照：ClusterIP Service `report-pdf`（即报告模板服务 `pdf.url` 的默认值 `http://report-pdf.kubesphere-nexus-system.svc:8080`）、Deployment，以及只放行带 `report.nexus.kubesphere.io/pdf-client: "true"` 标签的 Pod 的 NetworkPolicy。
+
+```bash
+kubectl apply -k deploy/report-pdf/
+```
+
+### 权限
+
 `previews`、`contexts`、模板写接口（`templates` 的 `create`、`update`、`delete`）与默认模板接口（`default-template` 的 `update`）不在入口规则内，只有 `global-admin` 这类拥有相应权限的角色可以访问。预览会渲染调用者提交的任意模板，应只开放给平台管理员。
 
 ## 部署要点
@@ -92,7 +116,7 @@ kubectl patch apiservice.service.nexus.kubesphere.io inspection-report \
 - 服务只以 ClusterIP 暴露，经 Nexus 转发访问。服务只提供 HTTP，而 `APIService` 的 `spec.service` 固定使用 HTTPS，所以用 `spec.url` 指向 `http://<service>.<namespace>.svc:8080`；改命名空间时要同步修改 `apiservice.yaml`。
 - 服务不访问 Nexus 巡检 API，不需要配置其地址。服务账号在模板所在命名空间 `get`、`list`、`watch` ConfigMap，并以自身身份 `create`、`update`、`patch`、`delete` ConfigMap 来执行模板写接口与默认模板接口；Kubernetes RBAC 不能按标签授权，服务只改动带模板标签的 ConfigMap。谁能调用写接口由 Nexus 入口鉴权决定。
 - 服务本身不鉴权，必须只让 Nexus 访问：`networkpolicy.yaml` 拒绝其他来源的入站流量，否则集群内任意工作负载都能绕过 Nexus 直接调用写接口，借用服务账号修改或删除模板。集群的 CNI 须支持 NetworkPolicy（如 Calico）；Nexus 的命名空间或 Pod 标签不同时要同步修改。kubelet 探针来自本节点，不受影响。
-- 镜像 `hub.kubesphere.com.cn/kubesphere/inspection-report-server`，支持 amd64 与 arm64；推送 main 时发布 `main`、`sha-<short>`，推送 `v*` tag 时发布 `<version>`、`<major>.<minor>`、`latest`。
-- 默认镜像基于 `gcr.io/distroless/cc-debian13:nonroot`，没有 shell；排查问题时改用同版本加 `-debug` 后缀的镜像（如 `1.2.3-debug`），基于 `debian:trixie-slim`，二进制和字体相同。两者都以 UID 65532 运行。
-- 镜像内置 `fonts-noto-cjk` 中的黑体（`Noto Sans CJK`，Regular 与 Bold）以渲染中文 PDF，报告全篇使用黑体；宋体（`Noto Serif CJK`）未使用，已从镜像中删除，见 [Dockerfile](Dockerfile)。
-- `fonts.dirs`（默认 `/usr/share/fonts`）下的字体以 mmap 方式加载，目录须只读：映射期间原地修改字体文件（截断或覆写内容）属于未定义行为，可能导致进程崩溃或读到被改动的字体数据；整体替换或删除文件不受影响。
+- 镜像 `hub.kubesphere.com.cn/kubesphere/inspection-report-server`（报告模板服务）与 `hub.kubesphere.com.cn/kubesphere/report-pdf`（PDF 渲染服务）由同一个 [Dockerfile](Dockerfile) 构建，支持 amd64 与 arm64；推送 main 时发布 `main`、`sha-<short>`，推送 `v*` tag 时发布 `<version>`、`<major>.<minor>`、`latest`。
+- 默认镜像基于 `gcr.io/distroless/cc-debian13:nonroot`，没有 shell；排查问题时改用同版本加 `-debug` 后缀的镜像（如 `1.2.3-debug`），基于 `debian:trixie-slim`，二进制（与字体）相同。都以 UID 65532 运行。
+- 只有 PDF 渲染服务的镜像带字体：内置 `fonts-noto-cjk` 中的黑体（`Noto Sans CJK`，Regular 与 Bold）以渲染中文 PDF，报告全篇使用黑体；宋体（`Noto Serif CJK`）未使用，已从镜像中删除。报告模板服务的镜像不带 Typst 与字体。
+- PDF 渲染服务 `fonts.dirs`（默认 `/usr/share/fonts`）下的字体以 mmap 方式加载，目录须只读：映射期间原地修改字体文件（截断或覆写内容）属于未定义行为，可能导致进程崩溃或读到被改动的字体数据；整体替换或删除文件不受影响。
