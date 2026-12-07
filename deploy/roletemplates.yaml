@@ -1,25 +1,27 @@
 # What tenant members may do with reports on their tenant's routes,
 # /kapis/cluster-inspection-report.nexus.kubesphere.io/v1alpha1/tenants/{tenant}/services/cluster-inspection/...,
-# which Nexus authorizes by the member's tenant roles. Nexus names the
-# resource by the first path segment after the service and the verb by the
-# method: POST /reports and /reports/export create reports, PUT
-# /default-template updates default-template, and DELETE /default-template,
-# which names no object, is deletecollection.
+# which Nexus authorizes by the resource named after the service and the
+# verb of the method: POST /reports, /reports/export, /contexts and
+# /previews create them, GET /templates lists the tenant's templates together
+# with the platform's, GET /platform-templates/{name} reads one platform
+# template, PUT /default-template updates default-template, and DELETE
+# /default-template, which names no object, is deletecollection.
 #
-# The platform routes, without /tenants/..., have no role here: only roles
-# that grant everything, such as platform administrators', reach them.
+# The templates are never granted on their own: cluster inspection's
+# BuiltinRoles, shipped with its chart, aggregate them by name,
+# cluster-inspection-viewer the first and cluster-inspection-admin both, so a
+# member granted neither has no access. Viewers render and export reports
+# with any template, the platform's included; only administrators write the
+# tenant's templates and its default.
 #
-# One template holds every permission of the tenant routes; tenants read
-# platform templates but never write them. aggregate-to-admin joins it to
-# the tenant administrator role. Nexus's built-in project-admin and regular
-# roles list their templates by name instead of by label, so other members
-# get it through roles an administrator builds from it.
+# The platform routes, without /tenants/..., have no template here: only
+# roles that grant everything, such as platform administrators', reach them.
 apiVersion: iam.nexus.kubesphere.io/v1alpha1
 kind: Category
 metadata:
-  name: tenant-cluster-inspection-report
+  name: cluster-inspection-report
   labels:
-    iam.nexus.kubesphere.io/scope: tenant
+    iam.nexus.kubesphere.io/scope: cluster
 spec:
   displayName:
     en: Inspection Reports
@@ -28,29 +30,45 @@ spec:
 apiVersion: iam.nexus.kubesphere.io/v1alpha1
 kind: RoleTemplate
 metadata:
-  name: cluster-inspection-report
+  name: cluster-inspection-report-view
   labels:
-    iam.nexus.kubesphere.io/category: tenant-cluster-inspection-report
+    iam.nexus.kubesphere.io/category: cluster-inspection-report
     iam.nexus.kubesphere.io/service-ref: cluster-inspection
-    iam.nexus.kubesphere.io/scope: tenant
-    iam.nexus.kubesphere.io/aggregate-to-admin: ""
+    iam.nexus.kubesphere.io/scope: cluster
 spec:
   displayName:
-    en: Inspection Reports and Templates
-    zh: 巡检报告与模板
+    en: Inspection Report Viewing
+    zh: 巡检报告查看
   description:
-    en: View and export the tenant's inspection reports; create, edit, preview and delete its report templates and set its default template.
-    zh: 查看并导出租户的巡检报告；新建、编辑、预览与删除租户的报告模板，设置租户默认模板。
+    en: View and export the tenant's inspection reports with its own or the platform's templates.
+    zh: 使用租户或平台的报告模板查看并导出租户的巡检报告。
   rules:
     - apiGroups: ["cluster-inspection-report.nexus.kubesphere.io"]
       resources: ["reports", "contexts", "previews"]
       verbs: ["create"]
     - apiGroups: ["cluster-inspection-report.nexus.kubesphere.io"]
-      resources: ["templates"]
-      verbs: ["get", "list", "create", "update", "delete"]
+      resources: ["templates", "platform-templates"]
+      verbs: ["get", "list"]
+---
+apiVersion: iam.nexus.kubesphere.io/v1alpha1
+kind: RoleTemplate
+metadata:
+  name: cluster-inspection-report-manage
+  labels:
+    iam.nexus.kubesphere.io/category: cluster-inspection-report
+    iam.nexus.kubesphere.io/service-ref: cluster-inspection
+    iam.nexus.kubesphere.io/scope: cluster
+spec:
+  displayName:
+    en: Inspection Report Template Management
+    zh: 巡检报告模板管理
+  description:
+    en: Create, edit and delete the tenant's report templates and set its default template.
+    zh: 新建、编辑与删除租户的报告模板，设置租户默认模板。
+  rules:
     - apiGroups: ["cluster-inspection-report.nexus.kubesphere.io"]
-      resources: ["platform-templates"]
-      verbs: ["get"]
+      resources: ["templates"]
+      verbs: ["create", "update", "delete"]
     - apiGroups: ["cluster-inspection-report.nexus.kubesphere.io"]
       resources: ["default-template"]
       verbs: ["update", "deletecollection"]
