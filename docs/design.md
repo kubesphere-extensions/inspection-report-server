@@ -235,7 +235,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 ### Nexus 后端
 
-- 以 `APIService` 转发报告服务，鉴权决定谁能调用报告、预览与模板接口。平台路由没有入口角色，只对拥有全部权限的角色（如 `global-admin`）开放。租户路由按租户角色鉴权，清单见 `deploy/roletemplates.yaml`：租户级 RoleTemplate `cluster-inspection-report` 包含租户路由的全部权限，带 `aggregate-to-admin` 并入租户 `admin`。其他成员由租户管理员以它组成角色后授予，不需要改动 Nexus。
+- 以 `APIService` 转发报告服务，鉴权决定谁能调用报告、预览与模板接口。平台路由没有入口角色，只对拥有全部权限的角色（如 `global-admin`）开放。租户路由按租户角色鉴权，清单见 `deploy/roletemplates.yaml`：RoleTemplate `cluster-inspection-report-view`（查看与导出报告、读模板）与 `cluster-inspection-report-manage`（写租户模板与默认模板），由集群巡检的 BuiltinRole 按名称聚合，`cluster-inspection-viewer` 得到前者，`cluster-inspection-admin` 得到两者；没有这两个角色的成员无权访问。
 - 提供每个集群原始 `InspectResult` 的透传，暂定 `GET tasks/{name}/report?type=json` 返回 `{ items: [{ cluster, provider?, result?, error? }] }`。KubeEye 只有单条读取支持 `type=json`，后端按记录的集群逐个读取。
 - 若控制台以巡检任务注解记录所选模板，巡检任务的创建与编辑接口需保存并返回该注解。
 
@@ -318,7 +318,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 - 租户路由：同一组接口挂在 `/kapis/{group}/v1alpha1/tenants/{tenant}/services/cluster-inspection/` 下。Nexus 只对带 `services/{service}` 段的路径按租户范围鉴权。`GET templates` 返回三层合并的列表并标出范围；`templates/{name}` 的增删改只作用于本租户模板。
 - 请求体与 `PUT default-template` 以 `{scope: builtin|platform|tenant, name}` 指定模板；请求体没有版本字段，直接替换，不兼容旧格式。`ReportDocument.template` 增加 `scope`，属于新增字段，文档版本不变；PDF 渲染服务把缺少 `scope` 的文档读作 `platform`。
 - 租户路由不校验记录所属租户：巡检任务没有租户标签（Nexus 按 fleet 代理到 KubeSphere 读取记录并由其鉴权），请求体又由调用方构造，校验无从实施也没有效果。
-- 租户权限暂不细分：一个 RoleTemplate `cluster-inspection-report`（`service-ref: cluster-inspection`、`scope: tenant`）包含读模板、生成与导出报告、增删改租户模板、设置与取消租户默认、预览与数据上下文，以 `aggregate-to-admin` 并入 `admin`，租户管理员默认拥有。Nexus 内置的 `project-admin`、`regular` 按名称（`templateNames`）列出模板，不按标签聚合，外部服务无法加入；为不改动 Nexus，其他成员由租户管理员以该 RoleTemplate 组成角色后授予，与 host-management 的做法一致。
+- 租户权限按查看与管理分为两个 RoleTemplate（`service-ref: cluster-inspection`、`scope: cluster`）：`cluster-inspection-report-view` 包含生成与导出报告、预览与数据上下文、读租户与平台模板；`cluster-inspection-report-manage` 包含增删改租户模板、设置与取消租户默认。它们不单独授予，由集群巡检 Chart 的 BuiltinRole 以 `aggregationRoleTemplates.templateNames` 聚合：`cluster-inspection-viewer` 聚合查看，`cluster-inspection-admin` 聚合两者。没有这两个角色的成员无权访问租户路由。
 - 平台路由与租户路由都有 `DELETE default-template`，取消本路由的指针，落到下一级默认模板。
 
 ### 交付
