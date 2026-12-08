@@ -197,7 +197,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 
 - 平台路由的模板写接口与默认模板接口作用于平台模板与平台指针；租户路由的作用于本租户模板与租户指针。
 - `GET /templates` 在平台路由列出内置与平台模板，在租户路由另含本租户模板，条目带 `scope`，按范围再按名称排序。`GET /templates/{name}` 在平台路由读内置与平台模板，在租户路由只读本租户模板；租户路由另有只读的 `GET /platform-templates/{name}` 读取内置与平台模板，供复制为租户模板。
-- 租户路由只接受本租户的记录：`task.metadata.labels["inspection.nexus.kubesphere.io/tenant"]` 须等于路径中的租户，否则 403，导出时先于其他检查。平台路由接受任何记录。
+- 两种路由都接受任何记录，不校验记录所属租户：KubeEye 的巡检任务不带租户标签，前端经 Nexus 的 `/tenants/{tenant}/services/cluster-inspection/fleets/{fleet}/...` 代理读取记录，由目标 KubeSphere 鉴权；请求体由调用方构造，按其中的字段校验也无法阻止伪造。报告服务只渲染调用方提交的数据，不读取其他巡检数据。
 - 路径中的租户名不是 DNS subdomain 时返回 404。
 
 | 接口                                  | 请求体                                                    | 返回 / 用途                                            | 分期   |
@@ -317,7 +317,7 @@ findings: # 所有集群、所有结果类型拉平后的统一问题列表
 - 平台路由保持现有路径，只对平台管理员开放；删除面向所有已登录用户的 `inspection-report-authenticated`。
 - 租户路由：同一组接口挂在 `/kapis/{group}/v1alpha1/tenants/{tenant}/services/cluster-inspection/` 下。Nexus 只对带 `services/{service}` 段的路径按租户范围鉴权。`GET templates` 返回三层合并的列表并标出范围；`templates/{name}` 的增删改只作用于本租户模板。
 - 请求体与 `PUT default-template` 以 `{scope: builtin|platform|tenant, name}` 指定模板；请求体没有版本字段，直接替换，不兼容旧格式。`ReportDocument.template` 增加 `scope`，属于新增字段，文档版本不变；PDF 渲染服务把缺少 `scope` 的文档读作 `platform`。
-- 租户路由校验记录所属任务的 `inspection.nexus.kubesphere.io/tenant` 标签等于路径中的租户。租户预览只能使用本租户的集群巡检记录。
+- 租户路由不校验记录所属租户：巡检任务没有租户标签（Nexus 按 fleet 代理到 KubeSphere 读取记录并由其鉴权），请求体又由调用方构造，校验无从实施也没有效果。
 - 租户权限暂不细分：一个 RoleTemplate `cluster-inspection-report`（`service-ref: cluster-inspection`、`scope: tenant`）包含读模板、生成与导出报告、增删改租户模板、设置与取消租户默认、预览与数据上下文，以 `aggregate-to-admin` 并入 `admin`，租户管理员默认拥有。Nexus 内置的 `project-admin`、`regular` 按名称（`templateNames`）列出模板，不按标签聚合，外部服务无法加入；为不改动 Nexus，其他成员由租户管理员以该 RoleTemplate 组成角色后授予，与 host-management 的做法一致。
 - 平台路由与租户路由都有 `DELETE default-template`，取消本路由的指针，落到下一级默认模板。
 

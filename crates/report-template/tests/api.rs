@@ -1479,76 +1479,31 @@ fn route(tenant: Option<&str>, path: &str) -> String {
     }
 }
 
-/// A finished record of an inspection of `tenant`.
-fn tenant_record(tenant: &str) -> Value {
-    let mut record = record("t", "Succeeded");
-    record["task"]["metadata"]["labels"] =
-        json!({ "inspection.nexus.kubesphere.io/tenant": tenant });
-    record
-}
-
+/// Records carry no tenant: KubeEye tasks are not labelled with one, and the
+/// body is the caller's anyway, so a tenant route takes any record, as
+/// tasks of cluster inspection come in.
 #[tokio::test]
-async fn tenant_routes_take_only_the_tenants_records() {
+async fn tenant_routes_take_records_of_any_tenant() {
     let app = app();
-    let mut unlabelled = record("t", "Succeeded");
-    let export = |record: Value| with(record, json!({ "name": "x" }));
-    for path in ["/reports", "/contexts", "/reports/export"] {
-        let body = |record: Value| {
-            if path == "/reports/export" {
-                export(record)
+    let mut labelled = record("t", "Succeeded");
+    labelled["task"]["metadata"]["labels"] =
+        json!({ "inspection.nexus.kubesphere.io/tenant": "t2" });
+    for record in [record("t", "Succeeded"), labelled] {
+        for path in ["/reports", "/contexts", "/reports/export"] {
+            let body = if path == "/reports/export" {
+                with(record.clone(), json!({ "name": "x" }))
             } else {
-                record
-            }
-        };
-        let (status, _, _) = call(
-            &app,
-            "POST",
-            &tenant_api("t1", path),
-            Some(body(tenant_record("t1"))),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{path}");
-        for record in [tenant_record("t2"), unlabelled.clone()] {
-            let (status, response, _) =
-                call(&app, "POST", &tenant_api("t1", path), Some(body(record))).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
-            assert_eq!(
-                json_of(&response)["message"],
-                "inspection record t does not belong to tenant t1"
-            );
+                record.clone()
+            };
+            let (status, _, _) = call(&app, "POST", &tenant_api("t1", path), Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
         }
-        // The platform reads every tenant's records.
-        let (status, _, _) = call(&app, "POST", &api(path), Some(body(tenant_record("t2")))).await;
-        assert_eq!(status, StatusCode::OK, "{path}");
+        let preview = with(record, json!({ "source": CUSTOM }));
+        let (status, body, _) =
+            call(&app, "POST", &tenant_api("t1", "/previews"), Some(preview)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&body)["template"]["scope"], "tenant");
     }
-
-    // Refused before anything else, even a bad name.
-    let (status, _, _) = call(
-        &app,
-        "POST",
-        &tenant_api("t1", "/reports/export"),
-        Some(with(tenant_record("t2"), json!({ "name": " " }))),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    // Refused before anything is said about the record.
-    unlabelled["task"]["status"]["phase"] = json!("Running");
-    let (status, _, _) = call(
-        &app,
-        "POST",
-        &tenant_api("t1", "/reports/export"),
-        Some(export(unlabelled)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    let preview = with(tenant_record("t2"), json!({ "source": CUSTOM }));
-    let (status, _, _) = call(&app, "POST", &tenant_api("t1", "/previews"), Some(preview)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let preview = with(tenant_record("t1"), json!({ "source": CUSTOM }));
-    let (status, body, _) = call(&app, "POST", &tenant_api("t1", "/previews"), Some(preview)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json_of(&body)["template"]["scope"], "tenant");
 }
 
 #[tokio::test]
@@ -1714,7 +1669,7 @@ async fn keeps_tenant_templates_apart() {
         (Some("t3"), "tenant", None),
         (None, "tenant", None),
     ] {
-        let record = tenant.map_or_else(|| record("t", "Succeeded"), tenant_record);
+        let record = record("t", "Succeeded");
         let (status, body, _) = call(
             &app,
             "POST",
@@ -1800,7 +1755,7 @@ async fn limits_the_templates_of_each_tenant() {
 /// `(scope, name)` of the template a report on the route of `tenant` that
 /// names none renders with.
 async fn default_of(app: &Router, tenant: Option<&str>) -> (Value, Value) {
-    let record = tenant.map_or_else(|| record("t", "Succeeded"), tenant_record);
+    let record = record("t", "Succeeded");
     let (status, body, _) = call(app, "POST", &route(tenant, "/reports"), Some(record)).await;
     assert_eq!(status, StatusCode::OK);
     let template = &json_of(&body)["template"];
