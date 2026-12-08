@@ -29,7 +29,7 @@ use crate::{
     engine::{Engine, RenderInput, filters::parse_offset},
     error::{Error, Result, TemplateIssue},
     pdf::PdfClient,
-    record::{RecordInput, TENANT_LABEL},
+    record::RecordInput,
     template::{
         ReportTemplate,
         crd::{Scope, TemplateTarget, is_tenant_name, is_valid_name},
@@ -119,22 +119,6 @@ impl Route {
     /// Whose templates and default the route writes.
     fn scope(&self) -> Scope {
         Scope::of_route(self.tenant())
-    }
-
-    /// Refuses records of other tenants on a tenant route, judged by the
-    /// tenant label of the inspection task. Platform routes take any.
-    fn check(&self, record: &RecordInput) -> Result<()> {
-        let Some(tenant) = self.tenant() else {
-            return Ok(());
-        };
-        let task = &record.task.metadata;
-        if task.labels.get(TENANT_LABEL).map(String::as_str) != Some(tenant) {
-            return Err(Error::OtherTenant {
-                name: task.name.clone(),
-                tenant: tenant.to_owned(),
-            });
-        }
-        Ok(())
     }
 }
 
@@ -316,14 +300,8 @@ pub struct UpdateTemplateBody {
 /// be one of its own templates, a platform template or a built-in one.
 pub type DefaultTemplateBody = TemplateSelector;
 
-/// The data context of a record, with the language, time zone and, on a
-/// tenant route, the record's tenant checked.
-fn data_context(
-    route: &Route,
-    record: &RecordInput,
-    options: &RenderOptions,
-) -> Result<DataContext> {
-    route.check(record)?;
+/// The data context of a record, with the language and time zone checked.
+fn data_context(record: &RecordInput, options: &RenderOptions) -> Result<DataContext> {
     let lang = options
         .lang
         .as_deref()
@@ -388,7 +366,7 @@ async fn create_report(
     route: Route,
     JsonBody(body): JsonBody<ReportBody>,
 ) -> Result<Json<ReportDocument>> {
-    let context = data_context(&route, &body.record, &body.options)?;
+    let context = data_context(&body.record, &body.options)?;
     Ok(Json(
         report(&state, &route, body.template.as_ref(), context).await?,
     ))
@@ -404,8 +382,6 @@ async fn export_report(
         options,
         template,
     } = &body.report;
-    // Another tenant's record is refused before saying anything else.
-    route.check(record)?;
     let name = check_name(&body.name)
         .map_err(Error::bad_request)?
         .to_owned();
@@ -415,7 +391,7 @@ async fn export_report(
     }
     // Judge clusters as the report does, so the page and the PDF agree. An
     // empty PDF helps no one; a page report still shows the failures.
-    let context = data_context(&route, record, options)?;
+    let context = data_context(record, options)?;
     if context
         .clusters
         .iter()
@@ -471,10 +447,11 @@ fn content_disposition(name: &str) -> String {
 }
 
 async fn create_context(
-    route: Route,
+    // Extracted to refuse invalid tenant names on tenant routes.
+    _route: Route,
     JsonBody(body): JsonBody<ContextBody>,
 ) -> Result<Json<DataContext>> {
-    Ok(Json(data_context(&route, &body.record, &body.options)?))
+    Ok(Json(data_context(&body.record, &body.options)?))
 }
 
 /// Parses and checks a template a request submits.
@@ -494,7 +471,7 @@ async fn preview(
     JsonBody(body): JsonBody<PreviewBody>,
 ) -> Result<Json<ReportDocument>> {
     let template = compile(&state, &body.source)?;
-    let context = data_context(&route, &body.record, &body.options)?;
+    let context = data_context(&body.record, &body.options)?;
     let document = render(
         &state,
         Arc::new(template),

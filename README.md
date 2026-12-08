@@ -68,7 +68,7 @@ APP_TEMPLATES__DIR=./deploy/templates APP_PDF__URL=http://127.0.0.1:8081 cargo r
 
 模板以 `{ scope, name }` 指定，`scope` 为 `builtin`、`platform` 或 `tenant`（本租户模板，只能在租户路由上指定，平台路由返回 400）；模板名只在同一 scope 内唯一。`template` 未指定时依次使用租户默认模板、平台默认模板与内置 `generic`，指定的模板不存在或无法加载时返回 404。报告文档的 `template` 带 `scope`。请求体默认不超过 32 MiB（`server.max_body_bytes`）。
 
-租户路由只接受本租户的记录：巡检任务（`task`）的标签 `inspection.nexus.kubesphere.io/tenant` 须等于路径中的租户，否则返回 403；路径中的租户名不合法时返回 404。
+租户路由不校验记录所属租户，报告服务只渲染请求体中的记录，记录的读取权限由 Nexus 代理到的 KubeSphere 控制；路径中的租户名不合法时返回 404。
 
 模板写接口把平台模板写为 `ReportTemplate` 对象 `platform.<模板名>`，租户模板写为 `tenant.<租户>.<模板名>`，其 ownerReference 指向 Nexus 的 `Tenant`，删除租户时一并删除；租户不存在时返回 404，每个租户最多 `tenant_templates.max_per_tenant`（默认 50）个模板，超出时返回 409。写接口返回 201、200、204 时已生效；报告服务的 watch 5 秒内未同步到本次写入时返回 202：写入已保存但尚未生效，随后的报告请求可能仍使用旧模板（或对新建的模板返回 404），同步后生效。模板名为 1 至 63 个小写字母、数字或 `-`。内置模板不可修改或删除（409），模板不合法时返回 400 与 `issues`。新建与修改以 Nexus 转发的 `X-Remote-User` 记录创建者与最后修改者，模板列表与详情返回 `createdBy`、`updatedBy`。`PUT /default-template` 把本路由的默认模板指针（平台为 `ReportTemplateDefault/platform`，租户为 `tenant.<租户>`）指向指定模板；租户默认模板可以是本租户、平台或内置模板，平台默认模板不能指定 `tenant`（400）；指定的模板不存在或无法加载时返回 404。`DELETE /default-template` 删除本路由的指针。租户指针缺失或指向的模板被删除、无法加载时，报告回退到平台默认模板，平台的再回退到 `generic`；`GET /templates` 的 `defaultTemplate` 返回本路由的指针本身（未设置时为 null），条目的 `default` 标出实际生效的模板，条目带 `scope`。以 `templates.dir` 读取模板或关闭 watch 时没有可写的存储，写接口返回 409。
 

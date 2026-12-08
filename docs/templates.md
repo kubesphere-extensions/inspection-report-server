@@ -58,7 +58,7 @@ curl -sH "$AUTH" -X DELETE "$REPORT/default-template"
 
 - 租户模板存为 `ReportTemplate/tenant.<租户>.<模板名>`，只对本租户可见，随租户删除；模板名只在本租户内唯一，可以与平台模板同名。每个租户最多 50 个（`tenant_templates.max_per_tenant`），超出时新建返回 409。
 - 租户路由的 `GET /templates` 列出内置、平台与本租户模板，条目的 `scope` 区分三者；`GET`、`PUT`、`DELETE /templates/{name}` 与 `POST /templates` 只作用于本租户模板。平台模板对租户只读，以 `GET /platform-templates/{name}` 读取后可复制为租户模板。
-- 报告请求以 `{"scope": "tenant", "name": ...}` 指定本租户模板，以 `platform`、`builtin` 指定平台与内置模板。租户路由只接受本租户的记录（巡检任务标签 `inspection.nexus.kubesphere.io/tenant` 等于路径中的租户），否则返回 403。
+- 报告请求以 `{"scope": "tenant", "name": ...}` 指定本租户模板，以 `platform`、`builtin` 指定平台与内置模板。租户路由不校验记录所属租户：记录由控制台经 Nexus 代理从 KubeSphere 读取并由其鉴权，报告服务只渲染请求体中的记录。
 - 租户默认模板由指针 `ReportTemplateDefault/tenant.<租户>` 指定，可指向本租户、平台或内置模板。报告依次使用租户默认模板、平台默认模板与 `generic`；`DELETE /default-template` 取消租户默认模板，回到平台默认模板。
 
 ```bash

@@ -704,7 +704,7 @@ REPORT="http://127.0.0.1:8080/kapis/platform-inspection-report.nexus.kubesphere.
 
 ### 7.3 查看上下文、试算预览与导出 PDF
 
-> **在线调试权限说明**：若通过 Nexus 访问线上的报告服务（而非本地 `127.0.0.1:8080`），平台路由只对 `global-admin` 这类拥有全部权限的角色开放；集群巡检的租户路由（`$REPORT/tenants/<租户>/services/cluster-inspection`）对租户管理员及其授权的成员开放，且只接受本租户的记录。
+> **在线调试权限说明**：若通过 Nexus 访问线上的报告服务（而非本地 `127.0.0.1:8080`），平台路由只对 `global-admin` 这类拥有全部权限的角色开放；集群巡检的租户路由（`$REPORT/tenants/<租户>/services/cluster-inspection`）对被授予集群巡检角色 `cluster-inspection-viewer`（生成、导出与预览报告）或 `cluster-inspection-admin`（另可写租户模板与默认模板）的租户成员开放，见 README 的[权限](../README.md#权限)。
 
 1. **查看规范化后的数据上下文**（核对字段名、Prometheus 样本标签、findings 结构）：
 

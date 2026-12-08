@@ -48,11 +48,6 @@ pub enum Error {
     #[snafu(display("tenant {tenant} not found"))]
     TenantNotFound { tenant: String },
 
-    /// A tenant route was asked about a record of another tenant, or of
-    /// none.
-    #[snafu(display("inspection record {name} does not belong to tenant {tenant}"))]
-    OtherTenant { name: String, tenant: String },
-
     /// The server has nowhere to write templates, as when it reads them
     /// from a directory.
     #[snafu(display("this server does not store report templates"))]
@@ -112,7 +107,6 @@ impl Error {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_REQUEST)
             }
             Error::TemplateNotFound { .. } | Error::TenantNotFound { .. } => StatusCode::NOT_FOUND,
-            Error::OtherTenant { .. } => StatusCode::FORBIDDEN,
             Error::TemplateReadOnly { .. }
             | Error::TemplateExists { .. }
             | Error::TemplateConflict { .. }
