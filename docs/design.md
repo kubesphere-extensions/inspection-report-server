@@ -63,7 +63,7 @@ Nexus Console ──① 读取记录、巡检任务、type=json 原始结果─�
 - 维护模板：内置模板、`ReportTemplate` 中的平台模板与租户模板、校验、回退与默认模板。
 - 资源限制。
 
-报告服务不做认证与授权，也不检查 `Authorization`：能否读取记录由控制台访问 Nexus 巡检 API 时判断，能否调用报告服务由 Nexus 鉴权判断。服务只以 ClusterIP 暴露，以 `APIService` 注册到 Nexus（平台巡检 group `platform-inspection-report.nexus.kubesphere.io`，集群巡检 `cluster-inspection-report.nexus.kubesphere.io`，version 都是 `v1alpha1`）后经 Nexus 转发访问。Nexus 原样转发 `/kapis/{group}/{version}/...` 路径，不剥前缀，因此接口挂在 `server.base_path` 下，默认即平台巡检的前缀。唯一的例外是租户路由的记录检查：租户只能提交本租户的记录，见[接口](#接口)。
+报告服务不做认证与授权，也不检查 `Authorization`：能否读取记录由控制台访问 Nexus 巡检 API 时判断，能否调用报告服务由 Nexus 鉴权判断。服务只以 ClusterIP 暴露，以 `APIService` 注册到 Nexus（平台巡检 group `platform-inspection-report.nexus.kubesphere.io`，集群巡检 `cluster-inspection-report.nexus.kubesphere.io`，version 都是 `v1alpha1`）后经 Nexus 转发访问。Nexus 原样转发 `/kapis/{group}/{version}/...` 路径，不剥前缀，因此接口挂在 `server.base_path` 下，默认即平台巡检的前缀。租户路由也不校验记录所属租户，见[接口](#接口)。
 
 控制台只渲染 `ReportDocument`，不感知模板。
 
