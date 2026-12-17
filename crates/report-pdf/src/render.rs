@@ -157,18 +157,29 @@ fn typst_array(items: &[String]) -> String {
 }
 
 /// Maximum consecutive ASCII characters without a line-break opportunity
-/// before inserting a zero-width space fallback.
+/// before inserting a zero-width space fallback in normal-width columns.
 const MAX_UNBREAKABLE_RUN: usize = 8;
+
+/// Conservative upper bound (in pt) for a wide ASCII glyph at 9pt, used to
+/// size the fallback break interval for narrow table columns.
+const WIDE_ASCII_CHAR_PT: f64 = 8.5;
+
+/// Horizontal cell padding in `findings-table` (`inset: (x: 8pt, y: 8pt)`).
+const TABLE_CELL_H_INSET_PT: f64 = 16.0;
+
+/// Extra horizontal padding inside `#let alert(...)` (`inset: (x: 3pt)`).
+const ALERT_H_INSET_PT: f64 = 6.0;
 
 /// Inserts zero-width spaces (`U+200B`) at soft line-break opportunities
 /// inside long unbreakable ASCII runs so Typst wraps table cells instead of
 /// overflowing into adjacent columns.
 ///
 /// Prefers semantic boundaries (camelCase / PascalCase transitions and
-/// identifier punctuation such as `_`, `.`, `:`), falling back to breaking
-/// after [`MAX_UNBREAKABLE_RUN`] consecutive characters for opaque tokens
-/// like hashes or random IDs.
-fn insert_soft_breaks(value: &str) -> String {
+/// identifier punctuation such as `-`, `/`, `_`, `.`, `:`), falling back to
+/// breaking after `max_run` consecutive characters for opaque tokens or
+/// narrow columns.
+fn insert_soft_breaks(value: &str, max_run: usize) -> String {
+    let max_run = max_run.max(1);
     let chars: Vec<char> = value.chars().collect();
     let mut out = String::with_capacity(value.len());
     let mut run_len = 0usize;
@@ -192,7 +203,7 @@ fn insert_soft_breaks(value: &str) -> String {
             _ => false,
         };
 
-        if is_camel_boundary || run_len >= MAX_UNBREAKABLE_RUN {
+        if is_camel_boundary || run_len >= max_run {
             out.push('\u{200b}');
             run_len = 0;
         }
@@ -200,10 +211,12 @@ fn insert_soft_breaks(value: &str) -> String {
         out.push(c);
         run_len += 1;
 
-        // Typst already breaks after '-' and '/'.
-        if matches!(c, '-' | '/') {
-            run_len = 0;
-        } else if matches!(c, '_' | '.' | ':' | ',' | ';' | '=' | '?' | '&' | '@') {
+        // Explicitly insert a soft break after '-' and '/' as well: UAX #14
+        // forbids breaking around '-' or '/' between digits (e.g. 123-456).
+        if matches!(
+            c,
+            '-' | '/' | '_' | '.' | ':' | ',' | ';' | '=' | '?' | '&' | '@'
+        ) {
             if next.is_some_and(|n| n.is_ascii() && !n.is_whitespace()) {
                 out.push('\u{200b}');
             }
@@ -221,11 +234,38 @@ fn typst_text(text: &ReportText) -> String {
     }
 }
 
-fn typst_cell_text(text: &ReportText) -> String {
+fn typst_cell_text(text: &ReportText, col_width_pt: f64) -> String {
     match text {
-        ReportText::Plain(text) => typst_string(&insert_soft_breaks(text)),
-        ReportText::Alert { alert } => format!("alert({})", typst_string(alert)),
+        ReportText::Plain(text) => {
+            let max_run = max_run_for_width(col_width_pt - TABLE_CELL_H_INSET_PT);
+            typst_string(&insert_soft_breaks(text, max_run))
+        }
+        ReportText::Alert { alert } => {
+            let max_run =
+                max_run_for_width(col_width_pt - TABLE_CELL_H_INSET_PT - ALERT_H_INSET_PT);
+            format!(
+                "alert({})",
+                typst_string(&insert_soft_breaks(alert, max_run))
+            )
+        }
     }
+}
+
+fn max_run_for_width(text_width_pt: f64) -> usize {
+    let chars = (text_width_pt.max(0.0) / WIDE_ASCII_CHAR_PT).floor() as usize;
+    chars.clamp(1, MAX_UNBREAKABLE_RUN)
+}
+
+/// Usable horizontal content width (in pt) of the configured paper after
+/// subtracting the page's horizontal margins (`2 * 1.3em` at `9pt`).
+fn usable_page_width_pt(paper: &str) -> f64 {
+    const A4_WIDTH_PT: f64 = 595.28;
+    const PAGE_H_MARGIN_PT: f64 = 2.0 * 1.3 * 9.0;
+    let width = paper
+        .parse::<typst::layout::Paper>()
+        .map(|p| p.width().to_pt())
+        .unwrap_or(A4_WIDTH_PT);
+    (width - PAGE_H_MARGIN_PT).max(0.0)
 }
 
 /// Estimates the single-line display width of a string in approximate ASCII
@@ -354,27 +394,50 @@ const PREAMBLE: &str = r##"#let line-stroke = 1pt + rgb("#cccccc60")
 )
 "##;
 
-fn render_table(table: &ReportTable, level: u8) -> String {
+fn render_table(table: &ReportTable, level: u8, usable_width_pt: f64) -> String {
     let mut parts = Vec::new();
     if let Some(title) = &table.title {
         parts.push(format!("#heading(level: {level}, {})", typst_string(title)));
     }
+    let weights = table_column_weights(table);
+    let total_weight = weights.iter().sum::<usize>().max(1) as f64;
+    let col_widths_pt: Vec<f64> = weights
+        .iter()
+        .map(|&w| usable_width_pt * (w as f64 / total_weight))
+        .collect();
+
     let headers = typst_array(
         &table
             .columns
             .iter()
-            .map(|c| typst_string(&insert_soft_breaks(c)))
+            .enumerate()
+            .map(|(col, c)| {
+                let width_pt = col_widths_pt.get(col).copied().unwrap_or(usable_width_pt);
+                let max_run = max_run_for_width(width_pt - TABLE_CELL_H_INSET_PT);
+                typst_string(&insert_soft_breaks(c, max_run))
+            })
             .collect::<Vec<_>>(),
     );
     let rows = typst_array(
         &table
             .rows
             .iter()
-            .map(|row| typst_array(&row.iter().map(typst_cell_text).collect::<Vec<_>>()))
+            .map(|row| {
+                typst_array(
+                    &row.iter()
+                        .enumerate()
+                        .map(|(col, cell)| {
+                            let width_pt =
+                                col_widths_pt.get(col).copied().unwrap_or(usable_width_pt);
+                            typst_cell_text(cell, width_pt)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect::<Vec<_>>(),
     );
     let widths = typst_array(
-        &table_column_weights(table)
+        &weights
             .into_iter()
             .map(|w| format!("{w}fr"))
             .collect::<Vec<_>>(),
@@ -386,12 +449,14 @@ fn render_table(table: &ReportTable, level: u8) -> String {
     parts.join("\n")
 }
 
-fn render_block(block: &ReportBlock, out: &mut Vec<String>) {
+fn render_block(block: &ReportBlock, usable_width_pt: f64, out: &mut Vec<String>) {
     match block {
         ReportBlock::Heading { level, text, .. } => {
             out.push(format!("#heading(level: {level}, {})", typst_string(text)));
         }
-        ReportBlock::Table { level, table, .. } => out.push(render_table(table, *level)),
+        ReportBlock::Table { level, table, .. } => {
+            out.push(render_table(table, *level, usable_width_pt))
+        }
         ReportBlock::Lines { lines, .. } => {
             for parts in lines {
                 out.push(format!(
@@ -407,7 +472,7 @@ fn render_block(block: &ReportBlock, out: &mut Vec<String>) {
                     format!(
                         "({}, {})",
                         typst_string(&item.label),
-                        typst_cell_text(&item.value)
+                        typst_cell_text(&item.value, usable_width_pt)
                     )
                 })
                 .collect();
@@ -423,7 +488,7 @@ fn render_block(block: &ReportBlock, out: &mut Vec<String>) {
                 out.push(format!("#heading(level: {level}, {})", typst_string(title)));
             }
             for block in blocks {
-                render_block(block, out);
+                render_block(block, usable_width_pt, out);
             }
         }
         ReportBlock::Error { message, path } => {
@@ -530,9 +595,10 @@ pub fn typst_source(document: &ReportDocument, name: &str, logo: Option<&str>) -
         }
         parts.push("#v(0.5em)".into());
     }
+    let usable_width_pt = usable_page_width_pt(&paper);
     let mut body = Vec::new();
     for block in &document.blocks {
-        render_block(block, &mut body);
+        render_block(block, usable_width_pt, &mut body);
     }
     parts.extend(body);
     format!("{}\n", parts.join("\n"))
@@ -764,30 +830,44 @@ mod tests {
     #[test]
     fn inserts_soft_breaks_at_boundaries_and_long_runs() {
         assert_eq!(
-            insert_soft_breaks("ControllersImagePullPolicyRule"),
+            insert_soft_breaks("ControllersImagePullPolicyRule", MAX_UNBREAKABLE_RUN),
             "Controll\u{200b}ers\u{200b}Image\u{200b}Pull\u{200b}Policy\u{200b}Rule"
         );
         assert_eq!(
-            insert_soft_breaks("HTTPServerStatus"),
+            insert_soft_breaks("HTTPServerStatus", MAX_UNBREAKABLE_RUN),
             "HTTP\u{200b}Server\u{200b}Status"
         );
         assert_eq!(
-            insert_soft_breaks("kube_system.pod:8080"),
+            insert_soft_breaks("kube_system.pod:8080", MAX_UNBREAKABLE_RUN),
             "kube_\u{200b}system.\u{200b}pod:\u{200b}8080"
         );
         assert_eq!(
-            insert_soft_breaks("Deployment.apps/v1"),
-            "Deployme\u{200b}nt.\u{200b}apps/v1"
+            insert_soft_breaks("Deployment.apps/v1", MAX_UNBREAKABLE_RUN),
+            "Deployme\u{200b}nt.\u{200b}apps/\u{200b}v1"
         );
-        assert_eq!(insert_soft_breaks("unidock-agent"), "unidock-agent");
-        assert_eq!(insert_soft_breaks("WARNING"), "WARNING");
         assert_eq!(
-            insert_soft_breaks("9f86d081884c7d659a2feaa0"),
+            insert_soft_breaks("1234567-1234567", MAX_UNBREAKABLE_RUN),
+            "1234567-\u{200b}1234567"
+        );
+        assert_eq!(
+            insert_soft_breaks("unidock-agent", MAX_UNBREAKABLE_RUN),
+            "unidock-\u{200b}agent"
+        );
+        assert_eq!(
+            insert_soft_breaks("WARNING", MAX_UNBREAKABLE_RUN),
+            "WARNING"
+        );
+        assert_eq!(
+            insert_soft_breaks("WARNING", 1),
+            "W\u{200b}A\u{200b}R\u{200b}N\u{200b}I\u{200b}N\u{200b}G"
+        );
+        assert_eq!(
+            insert_soft_breaks("9f86d081884c7d659a2feaa0", MAX_UNBREAKABLE_RUN),
             "9f86d081\u{200b}884c7d65\u{200b}9a2feaa0"
         );
         // CJK text is untouched.
         assert_eq!(
-            insert_soft_breaks("当前资源镜像拉取策略为 Always"),
+            insert_soft_breaks("当前资源镜像拉取策略为 Always", MAX_UNBREAKABLE_RUN),
             "当前资源镜像拉取策略为 Always"
         );
     }
@@ -908,6 +988,74 @@ mod tests {
                 },
                 pdf_only: false,
             },
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("Narrow short column".into()),
+                    columns: (1..=8).map(|i| format!("Col{i}")).collect(),
+                    rows: vec![
+                        std::iter::once("WARNING".into())
+                            .chain(std::iter::repeat_n("X".into(), 7))
+                            .collect(),
+                        std::iter::once("OK".into())
+                            .chain(std::iter::repeat_n("one two three four five six".into(), 7))
+                            .collect(),
+                    ],
+                    empty_text: "empty".into(),
+                },
+                pdf_only: false,
+            },
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("Hyphenated digits".into()),
+                    columns: (1..=6).map(|i| format!("Col{i}")).collect(),
+                    rows: vec![vec![
+                        "1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567".into(),
+                        "Next".into(),
+                        "Last".into(),
+                        "A".into(),
+                        "B".into(),
+                        "C".into(),
+                    ]],
+                    empty_text: "empty".into(),
+                },
+                pdf_only: false,
+            },
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("Long alert badge".into()),
+                    columns: vec!["Alert".into(), "Next".into(), "Last".into()],
+                    rows: vec![vec![
+                        ReportText::Alert {
+                            alert: "0123456789abcdef".repeat(6),
+                        },
+                        "Next".into(),
+                        "Last".into(),
+                    ]],
+                    empty_text: "empty".into(),
+                },
+                pdf_only: false,
+            },
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("Multi-page table".into()),
+                    columns: vec!["Index".into(), "Name".into(), "Status".into()],
+                    rows: (1..=70)
+                        .map(|i| {
+                            vec![
+                                ReportText::Plain(i.to_string()),
+                                ReportText::Plain(format!("item-{i}")),
+                                "OK".into(),
+                            ]
+                        })
+                        .collect(),
+                    empty_text: "empty".into(),
+                },
+                pdf_only: false,
+            },
         ];
 
         let renderer = PdfRenderer::new(&[], 1 << 20);
@@ -917,23 +1065,24 @@ mod tests {
             .with_static_source_file_resolver([("main.typ", source)])
             .build();
         let compiled: PagedDocument = engine.compile("main.typ").output.unwrap();
+        assert!(compiled.pages().len() >= 2, "expected a multi-page PDF");
 
-        let mut boxes = Vec::new();
-        for page in compiled.pages() {
+        // Verify per page that no two text boxes on the same line overlap horizontally.
+        for (page_index, page) in compiled.pages().iter().enumerate() {
+            let mut boxes = Vec::new();
             collect_text_boxes(&page.frame, Point::zero(), &mut boxes);
-        }
-
-        // Verify no two text boxes on the same line overlap horizontally.
-        for i in 0..boxes.len() {
-            for j in (i + 1)..boxes.len() {
-                let (ref t1, x1_min, x1_max, y1_min, y1_max) = boxes[i];
-                let (ref t2, x2_min, x2_max, y2_min, y2_max) = boxes[j];
-                let y_overlap = y1_min < y2_max - 1.0 && y2_min < y1_max - 1.0;
-                let x_overlap = x1_min < x2_max - 0.5 && x2_min < x1_max - 0.5;
-                assert!(
-                    !(y_overlap && x_overlap),
-                    "text boxes overlap: {t1:?} ({x1_min:.1}..{x1_max:.1}, y={y1_min:.1}..{y1_max:.1}) vs {t2:?} ({x2_min:.1}..{x2_max:.1}, y={y2_min:.1}..{y2_max:.1})"
-                );
+            for i in 0..boxes.len() {
+                for j in (i + 1)..boxes.len() {
+                    let (ref t1, x1_min, x1_max, y1_min, y1_max) = boxes[i];
+                    let (ref t2, x2_min, x2_max, y2_min, y2_max) = boxes[j];
+                    let y_overlap = y1_min < y2_max - 1.0 && y2_min < y1_max - 1.0;
+                    let x_overlap = x1_min < x2_max - 0.5 && x2_min < x1_max - 0.5;
+                    assert!(
+                        !(y_overlap && x_overlap),
+                        "page {} text boxes overlap: {t1:?} ({x1_min:.1}..{x1_max:.1}, y={y1_min:.1}..{y1_max:.1}) vs {t2:?} ({x2_min:.1}..{x2_max:.1}, y={y2_min:.1}..{y2_max:.1})",
+                        page_index + 1,
+                    );
+                }
             }
         }
     }
