@@ -170,27 +170,58 @@ const TABLE_CELL_H_INSET_PT: f64 = 16.0;
 /// Extra horizontal padding inside `#let alert(...)` (`inset: (x: 3pt)`).
 const ALERT_H_INSET_PT: f64 = 6.0;
 
+/// Conservative upper bound (in pt) for a single ASCII glyph at 9pt, used to
+/// decide whether an unbreakable ASCII token can fit in a column without
+/// inserting soft breaks.
+fn estimated_ascii_pt(c: char) -> f64 {
+    if c.is_ascii_uppercase() {
+        WIDE_ASCII_CHAR_PT
+    } else {
+        6.0
+    }
+}
+
 /// Inserts zero-width spaces (`U+200B`) at soft line-break opportunities
-/// inside long unbreakable ASCII runs so Typst wraps table cells instead of
-/// overflowing into adjacent columns.
+/// inside ASCII tokens that may exceed `text_width_pt`, so Typst wraps
+/// overflowing table cells while leaving tokens that already fit untouched
+/// (preserving exact PDF text search and copy).
 ///
-/// Prefers semantic boundaries (camelCase / PascalCase transitions and
-/// identifier punctuation such as `-`, `/`, `_`, `.`, `:`), falling back to
-/// breaking after `max_run` consecutive characters for opaque tokens or
-/// narrow columns.
-fn insert_soft_breaks(value: &str, max_run: usize) -> String {
-    let max_run = max_run.max(1);
-    let chars: Vec<char> = value.chars().collect();
+/// For overflowing tokens, prefers semantic boundaries (camelCase / PascalCase
+/// transitions and identifier punctuation such as `-`, `/`, `_`, `.`, `:`),
+/// falling back to breaking after `max_run` consecutive characters.
+fn insert_soft_breaks(value: &str, text_width_pt: f64) -> String {
+    let text_width_pt = text_width_pt.max(0.0);
+    let max_run = max_run_for_width(text_width_pt);
     let mut out = String::with_capacity(value.len());
-    let mut run_len = 0usize;
+    let mut token = String::new();
 
-    for (i, &c) in chars.iter().enumerate() {
-        if c.is_whitespace() || !c.is_ascii() {
+    for c in value.chars() {
+        if c.is_ascii() && !c.is_whitespace() {
+            token.push(c);
+        } else {
+            flush_ascii_token(&token, text_width_pt, max_run, &mut out);
+            token.clear();
             out.push(c);
-            run_len = 0;
-            continue;
         }
+    }
+    flush_ascii_token(&token, text_width_pt, max_run, &mut out);
 
+    out
+}
+
+fn flush_ascii_token(token: &str, text_width_pt: f64, max_run: usize, out: &mut String) {
+    if token.is_empty() {
+        return;
+    }
+    let estimated_pt: f64 = token.chars().map(estimated_ascii_pt).sum();
+    if estimated_pt <= text_width_pt {
+        out.push_str(token);
+        return;
+    }
+
+    let chars: Vec<char> = token.chars().collect();
+    let mut run_len = 0usize;
+    for (i, &c) in chars.iter().enumerate() {
         let prev = i.checked_sub(1).map(|idx| chars[idx]);
         let next = chars.get(i + 1).copied();
 
@@ -217,14 +248,12 @@ fn insert_soft_breaks(value: &str, max_run: usize) -> String {
             c,
             '-' | '/' | '_' | '.' | ':' | ',' | ';' | '=' | '?' | '&' | '@'
         ) {
-            if next.is_some_and(|n| n.is_ascii() && !n.is_whitespace()) {
+            if next.is_some() {
                 out.push('\u{200b}');
             }
             run_len = 0;
         }
     }
-
-    out
 }
 
 fn typst_text(text: &ReportText) -> String {
@@ -236,16 +265,15 @@ fn typst_text(text: &ReportText) -> String {
 
 fn typst_cell_text(text: &ReportText, col_width_pt: f64) -> String {
     match text {
-        ReportText::Plain(text) => {
-            let max_run = max_run_for_width(col_width_pt - TABLE_CELL_H_INSET_PT);
-            typst_string(&insert_soft_breaks(text, max_run))
-        }
+        ReportText::Plain(text) => typst_string(&insert_soft_breaks(
+            text,
+            col_width_pt - TABLE_CELL_H_INSET_PT,
+        )),
         ReportText::Alert { alert } => {
-            let max_run =
-                max_run_for_width(col_width_pt - TABLE_CELL_H_INSET_PT - ALERT_H_INSET_PT);
+            let text_width_pt = col_width_pt - TABLE_CELL_H_INSET_PT - ALERT_H_INSET_PT;
             format!(
                 "alert({})",
-                typst_string(&insert_soft_breaks(alert, max_run))
+                typst_string(&insert_soft_breaks(alert, text_width_pt))
             )
         }
     }
@@ -413,8 +441,7 @@ fn render_table(table: &ReportTable, level: u8, usable_width_pt: f64) -> String 
             .enumerate()
             .map(|(col, c)| {
                 let width_pt = col_widths_pt.get(col).copied().unwrap_or(usable_width_pt);
-                let max_run = max_run_for_width(width_pt - TABLE_CELL_H_INSET_PT);
-                typst_string(&insert_soft_breaks(c, max_run))
+                typst_string(&insert_soft_breaks(c, width_pt - TABLE_CELL_H_INSET_PT))
             })
             .collect::<Vec<_>>(),
     );
@@ -829,46 +856,43 @@ mod tests {
 
     #[test]
     fn inserts_soft_breaks_at_boundaries_and_long_runs() {
+        // Tokens that fit in the column stay verbatim (searchable and copyable).
+        assert_eq!(insert_soft_breaks("pod-12", 120.0), "pod-12");
+        assert_eq!(insert_soft_breaks("unidock-agent", 120.0), "unidock-agent");
+        assert_eq!(insert_soft_breaks("WARNING", 120.0), "WARNING");
         assert_eq!(
-            insert_soft_breaks("ControllersImagePullPolicyRule", MAX_UNBREAKABLE_RUN),
+            insert_soft_breaks("当前资源镜像拉取策略为 Always", 120.0),
+            "当前资源镜像拉取策略为 Always"
+        );
+
+        // Tokens exceeding the column width get semantic and fallback breaks.
+        assert_eq!(
+            insert_soft_breaks("ControllersImagePullPolicyRule", 100.0),
             "Controll\u{200b}ers\u{200b}Image\u{200b}Pull\u{200b}Policy\u{200b}Rule"
         );
         assert_eq!(
-            insert_soft_breaks("HTTPServerStatus", MAX_UNBREAKABLE_RUN),
+            insert_soft_breaks("HTTPServerStatus", 80.0),
             "HTTP\u{200b}Server\u{200b}Status"
         );
         assert_eq!(
-            insert_soft_breaks("kube_system.pod:8080", MAX_UNBREAKABLE_RUN),
+            insert_soft_breaks("kube_system.pod:8080", 80.0),
             "kube_\u{200b}system.\u{200b}pod:\u{200b}8080"
         );
         assert_eq!(
-            insert_soft_breaks("Deployment.apps/v1", MAX_UNBREAKABLE_RUN),
+            insert_soft_breaks("Deployment.apps/v1", 80.0),
             "Deployme\u{200b}nt.\u{200b}apps/\u{200b}v1"
         );
         assert_eq!(
-            insert_soft_breaks("1234567-1234567", MAX_UNBREAKABLE_RUN),
+            insert_soft_breaks("1234567-1234567", 70.0),
             "1234567-\u{200b}1234567"
         );
         assert_eq!(
-            insert_soft_breaks("unidock-agent", MAX_UNBREAKABLE_RUN),
-            "unidock-\u{200b}agent"
-        );
-        assert_eq!(
-            insert_soft_breaks("WARNING", MAX_UNBREAKABLE_RUN),
-            "WARNING"
-        );
-        assert_eq!(
-            insert_soft_breaks("WARNING", 1),
+            insert_soft_breaks("WARNING", 15.0),
             "W\u{200b}A\u{200b}R\u{200b}N\u{200b}I\u{200b}N\u{200b}G"
         );
         assert_eq!(
-            insert_soft_breaks("9f86d081884c7d659a2feaa0", MAX_UNBREAKABLE_RUN),
+            insert_soft_breaks("9f86d081884c7d659a2feaa0", 80.0),
             "9f86d081\u{200b}884c7d65\u{200b}9a2feaa0"
-        );
-        // CJK text is untouched.
-        assert_eq!(
-            insert_soft_breaks("当前资源镜像拉取策略为 Always", MAX_UNBREAKABLE_RUN),
-            "当前资源镜像拉取策略为 Always"
         );
     }
 
@@ -1042,13 +1066,13 @@ mod tests {
                 level: 2,
                 table: ReportTable {
                     title: Some("Multi-page table".into()),
-                    columns: vec!["Index".into(), "Name".into(), "Status".into()],
+                    columns: vec!["ID".into(), "Name".into(), "Status".into()],
                     rows: (1..=70)
                         .map(|i| {
                             vec![
                                 ReportText::Plain(i.to_string()),
-                                ReportText::Plain(format!("item-{i}")),
-                                "OK".into(),
+                                ReportText::Plain(format!("pod-{i}")),
+                                "Ready".into(),
                             ]
                         })
                         .collect(),
@@ -1067,10 +1091,23 @@ mod tests {
         let compiled: PagedDocument = engine.compile("main.typ").output.unwrap();
         assert!(compiled.pages().len() >= 2, "expected a multi-page PDF");
 
-        // Verify per page that no two text boxes on the same line overlap horizontally.
+        // Verify per page that no two text boxes on the same line overlap horizontally,
+        // and that short identifiers like "pod-12" remain searchable without U+200B.
+        let mut found_pod_12 = false;
         for (page_index, page) in compiled.pages().iter().enumerate() {
             let mut boxes = Vec::new();
             collect_text_boxes(&page.frame, Point::zero(), &mut boxes);
+            for (text, ..) in &boxes {
+                if text == "pod-12" {
+                    found_pod_12 = true;
+                }
+                if text.starts_with("pod-") {
+                    assert!(
+                        !text.contains('\u{200b}'),
+                        "short identifier should not contain U+200B: {text:?}"
+                    );
+                }
+            }
             for i in 0..boxes.len() {
                 for j in (i + 1)..boxes.len() {
                     let (ref t1, x1_min, x1_max, y1_min, y1_max) = boxes[i];
@@ -1085,5 +1122,6 @@ mod tests {
                 }
             }
         }
+        assert!(found_pod_12, "expected exact 'pod-12' without U+200B");
     }
 }
