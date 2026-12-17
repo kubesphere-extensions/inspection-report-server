@@ -264,10 +264,16 @@ const PREAMBLE: &str = r##"#let line-stroke = 1pt + rgb("#cccccc60")
 
 // Only slice printable ASCII runs, where byte offsets are character boundaries.
 // Bound the search to a line at a time even for very long hashes.
-#let wrap-token(token, width) = {
+#let wrap-token(token, width, opening, closing) = {
   let start = 0
   while start < token.len() {
-    let fits(end) = measure(token.slice(start, end)).width <= width
+    // Keep opening and closing punctuation with the first and last pieces.
+    let piece(end) = {
+      let left = if start == 0 { opening } else { "" }
+      let right = if end == token.len() { closing } else { "" }
+      left + token.slice(start, end) + right
+    }
+    let fits(end) = measure(piece(end)).width <= width
     let lo = start + 1
     let hi = calc.min(start + 8, token.len())
     while hi < token.len() and fits(hi) {
@@ -280,17 +286,20 @@ const PREAMBLE: &str = r##"#let line-stroke = 1pt + rgb("#cccccc60")
     }
     // Prefer a nearby separator or camel-case boundary over splitting a word.
     if lo < token.len() {
-      let prefix = token.slice(start, lo)
-      let boundaries = prefix.matches(regex("[-/_.:,;=?&@]|[a-z0-9][A-Z]"))
+      // Include a following lowercase letter to recognize HTTP|Server even
+      // when only HTTPS fits. A separator outside the line must not win.
+      let next = token.slice(lo, lo + 1)
+      let prefix = token.slice(start, lo) + if next.contains(regex("[a-z]")) { next } else { "" }
+      let boundaries = prefix.matches(regex("[-/_.:,;=?&@]|[a-z0-9][A-Z]|[A-Z][A-Z][a-z]"))
       if boundaries.len() > 0 {
         let last = boundaries.last()
         let cut = last.start + 1
-        if cut * 2 >= prefix.len() and fits(start + cut) { lo = start + cut }
+        if cut * 2 >= lo - start and fits(start + cut) { lo = start + cut }
       }
-      box(token.slice(start, lo))
+      box(piece(lo))
       linebreak()
     } else {
-      token.slice(start)
+      piece(lo)
     }
     start = lo
   }
@@ -301,12 +310,14 @@ const PREAMBLE: &str = r##"#let line-stroke = 1pt + rgb("#cccccc60")
 #let cell-text(value) = layout(size => {
   if measure(value).width <= size.width { return value }
   let start = 0
-  for part in value.matches(regex("[!-~]+")) {
+  let runs = regex("([（【「『《〈〔［｛“‘]*)([!-~]+)([）】」』》〉〕］｝”’，。：；！？、]*)")
+  for part in value.matches(runs) {
     value.slice(start, part.start)
     if measure(part.text).width <= size.width {
       part.text
     } else {
-      wrap-token(part.text, size.width)
+      let (opening, token, closing) = part.captures
+      wrap-token(token, size.width, opening, closing)
     }
     start = part.end
   }
@@ -799,6 +810,46 @@ mod tests {
                     ));
                 }
                 _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn cell_text_wraps_punctuation_and_acronyms() {
+        let renderer = PdfRenderer::new(&[], 1 << 20);
+        // Choose widths from the active font so the test needs no system fonts.
+        for (value, fitting_prefix) in [
+            ("规则（pod-12345678901）", "pod-12345678901"),
+            ("规则（ControllersImagePullPolicyRule）", "Controllers"),
+            ("策略为ControllersImagePullPolicyRule，请修改", "PolicyRule"),
+            ("HTTPServerStatus", "HTTPS"),
+            ("URLPath", "URLP"),
+        ] {
+            let source = format!(
+                r#"{PREAMBLE}
+#set page(margin: 0pt)
+#set text(size: 9pt, lang: "zh")
+#context page(width: measure("{fitting_prefix}").width, height: auto, cell-text("{value}"))
+"#
+            );
+            let engine = TypstEngine::builder()
+                .fonts(renderer.fonts.clone())
+                .with_static_source_file_resolver([("main.typ", source)])
+                .build();
+            let compiled: PagedDocument = engine.compile("main.typ").output.unwrap();
+            let mut boxes = Vec::new();
+            for page in compiled.pages() {
+                collect_text_boxes(&page.frame, Point::zero(), &mut boxes);
+                let width = page.frame.width().to_pt();
+                assert!(
+                    boxes.iter().all(|b| b.2 <= width + 0.01),
+                    "{value} {width}: {boxes:?}"
+                );
+            }
+            let text: String = boxes.iter().map(|b| b.0.as_str()).collect();
+            assert_eq!(text, value);
+            if let Some(acronym) = ["HTTP", "URL"].into_iter().find(|a| value.starts_with(a)) {
+                assert_eq!(boxes[0].0, acronym);
             }
         }
     }
