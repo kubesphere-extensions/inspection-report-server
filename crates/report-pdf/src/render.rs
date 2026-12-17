@@ -156,11 +156,117 @@ fn typst_array(items: &[String]) -> String {
     }
 }
 
+/// Maximum consecutive ASCII characters without a line-break opportunity
+/// before inserting a zero-width space fallback.
+const MAX_UNBREAKABLE_RUN: usize = 8;
+
+/// Inserts zero-width spaces (`U+200B`) at soft line-break opportunities
+/// inside long unbreakable ASCII runs so Typst wraps table cells instead of
+/// overflowing into adjacent columns.
+///
+/// Prefers semantic boundaries (camelCase / PascalCase transitions and
+/// identifier punctuation such as `_`, `.`, `:`), falling back to breaking
+/// after [`MAX_UNBREAKABLE_RUN`] consecutive characters for opaque tokens
+/// like hashes or random IDs.
+fn insert_soft_breaks(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    let mut run_len = 0usize;
+
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_whitespace() || !c.is_ascii() {
+            out.push(c);
+            run_len = 0;
+            continue;
+        }
+
+        let prev = i.checked_sub(1).map(|idx| chars[idx]);
+        let next = chars.get(i + 1).copied();
+
+        let is_camel_boundary = match prev {
+            Some(p) if run_len > 0 && c.is_ascii_uppercase() => {
+                p.is_ascii_lowercase()
+                    || p.is_ascii_digit()
+                    || (p.is_ascii_uppercase() && next.is_some_and(|n| n.is_ascii_lowercase()))
+            }
+            _ => false,
+        };
+
+        if is_camel_boundary || run_len >= MAX_UNBREAKABLE_RUN {
+            out.push('\u{200b}');
+            run_len = 0;
+        }
+
+        out.push(c);
+        run_len += 1;
+
+        // Typst already breaks after '-' and '/'.
+        if matches!(c, '-' | '/') {
+            run_len = 0;
+        } else if matches!(c, '_' | '.' | ':' | ',' | ';' | '=' | '?' | '&' | '@') {
+            if next.is_some_and(|n| n.is_ascii() && !n.is_whitespace()) {
+                out.push('\u{200b}');
+            }
+            run_len = 0;
+        }
+    }
+
+    out
+}
+
 fn typst_text(text: &ReportText) -> String {
     match text {
         ReportText::Plain(text) => typst_string(text),
         ReportText::Alert { alert } => format!("alert({})", typst_string(alert)),
     }
+}
+
+fn typst_cell_text(text: &ReportText) -> String {
+    match text {
+        ReportText::Plain(text) => typst_string(&insert_soft_breaks(text)),
+        ReportText::Alert { alert } => format!("alert({})", typst_string(alert)),
+    }
+}
+
+/// Estimates the single-line display width of a string in approximate ASCII
+/// character units (non-ASCII characters count as 2).
+fn display_width(text: &str) -> usize {
+    text.lines()
+        .map(|line| {
+            line.chars()
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Computes proportional `fr` column weights from header and cell display
+/// widths, clamped so short columns keep room for padding and long text
+/// columns do not starve neighbors.
+fn table_column_weights(table: &ReportTable) -> Vec<usize> {
+    const PADDING_UNITS: usize = 6;
+    const MIN_WEIGHT: usize = 12;
+    const MAX_WEIGHT: usize = 32;
+
+    table
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(col, header)| {
+            let mut max_w = display_width(header);
+            for row in &table.rows {
+                if let Some(cell) = row.get(col) {
+                    let cell_text = match cell {
+                        ReportText::Plain(s) => s.as_str(),
+                        ReportText::Alert { alert } => alert.as_str(),
+                    };
+                    max_w = max_w.max(display_width(cell_text));
+                }
+            }
+            (max_w + PADDING_UNITS).clamp(MIN_WEIGHT, MAX_WEIGHT)
+        })
+        .collect()
 }
 
 /// Typst language and region of a report language.
@@ -217,7 +323,7 @@ const PREAMBLE: &str = r##"#let line-stroke = 1pt + rgb("#cccccc60")
 
 #let summary-line(parts) = block(inset: (left: 2em), below: 0.6em, parts.join())
 
-#let findings-table(headers, rows, empty) = {
+#let findings-table(headers, rows, empty, widths) = {
   set table.header(repeat: true)
   show table.cell: set align(left + horizon)
   show table.cell.where(y: 0): set align(left + top)
@@ -227,7 +333,7 @@ const PREAMBLE: &str = r##"#let line-stroke = 1pt + rgb("#cccccc60")
     rows.flatten()
   }
   table(
-    columns: (auto,) + (1fr,) * (headers.len() - 1),
+    columns: widths,
     inset: (x: 8pt, y: 8pt),
     stroke: (x, y) => (top: if y == 0 { line-stroke } else { none }, bottom: line-stroke),
     table.header(..headers.map(header => strong(header))),
@@ -257,18 +363,24 @@ fn render_table(table: &ReportTable, level: u8) -> String {
         &table
             .columns
             .iter()
-            .map(|c| typst_string(c))
+            .map(|c| typst_string(&insert_soft_breaks(c)))
             .collect::<Vec<_>>(),
     );
     let rows = typst_array(
         &table
             .rows
             .iter()
-            .map(|row| typst_array(&row.iter().map(typst_text).collect::<Vec<_>>()))
+            .map(|row| typst_array(&row.iter().map(typst_cell_text).collect::<Vec<_>>()))
+            .collect::<Vec<_>>(),
+    );
+    let widths = typst_array(
+        &table_column_weights(table)
+            .into_iter()
+            .map(|w| format!("{w}fr"))
             .collect::<Vec<_>>(),
     );
     parts.push(format!(
-        "#findings-table({headers}, {rows}, {})",
+        "#findings-table({headers}, {rows}, {}, {widths})",
         typst_string(&table.empty_text)
     ));
     parts.join("\n")
@@ -295,7 +407,7 @@ fn render_block(block: &ReportBlock, out: &mut Vec<String>) {
                     format!(
                         "({}, {})",
                         typst_string(&item.label),
-                        typst_text(&item.value)
+                        typst_cell_text(&item.value)
                     )
                 })
                 .collect();
@@ -647,5 +759,182 @@ mod tests {
         let mut ours: Vec<String> = paper::PAPERS.iter().map(|name| name.to_string()).collect();
         ours.sort();
         assert_eq!(ours, typst);
+    }
+
+    #[test]
+    fn inserts_soft_breaks_at_boundaries_and_long_runs() {
+        assert_eq!(
+            insert_soft_breaks("ControllersImagePullPolicyRule"),
+            "Controll\u{200b}ers\u{200b}Image\u{200b}Pull\u{200b}Policy\u{200b}Rule"
+        );
+        assert_eq!(
+            insert_soft_breaks("HTTPServerStatus"),
+            "HTTP\u{200b}Server\u{200b}Status"
+        );
+        assert_eq!(
+            insert_soft_breaks("kube_system.pod:8080"),
+            "kube_\u{200b}system.\u{200b}pod:\u{200b}8080"
+        );
+        assert_eq!(
+            insert_soft_breaks("Deployment.apps/v1"),
+            "Deployme\u{200b}nt.\u{200b}apps/v1"
+        );
+        assert_eq!(insert_soft_breaks("unidock-agent"), "unidock-agent");
+        assert_eq!(insert_soft_breaks("WARNING"), "WARNING");
+        assert_eq!(
+            insert_soft_breaks("9f86d081884c7d659a2feaa0"),
+            "9f86d081\u{200b}884c7d65\u{200b}9a2feaa0"
+        );
+        // CJK text is untouched.
+        assert_eq!(
+            insert_soft_breaks("当前资源镜像拉取策略为 Always"),
+            "当前资源镜像拉取策略为 Always"
+        );
+    }
+
+    #[test]
+    fn weights_table_columns_by_content() {
+        let table = ReportTable {
+            title: None,
+            columns: vec![
+                "Name".into(),
+                "Kind".into(),
+                "NameSpace".into(),
+                "Message".into(),
+                "Reason".into(),
+                "Level".into(),
+            ],
+            rows: vec![vec![
+                "unidock-agent".into(),
+                "Deployment.apps/v1".into(),
+                "unidock-system".into(),
+                "ControllersImagePullPolicyRule".into(),
+                "当前资源镜像拉取策略为 Always，需要修改为 IfNotPresent".into(),
+                "WARNING".into(),
+            ]],
+            empty_text: "暂无巡检数据".into(),
+        };
+        let weights = table_column_weights(&table);
+        assert_eq!(weights.len(), 6);
+        // Long text columns get strictly more weight than short columns like Level.
+        assert!(weights[3] > weights[5], "{weights:?}");
+        assert!(weights[4] > weights[5], "{weights:?}");
+    }
+
+    #[test]
+    fn long_table_cells_do_not_overlap_neighbors() {
+        use typst::layout::{Frame, FrameItem, Point};
+
+        fn collect_text_boxes(
+            frame: &Frame,
+            offset: Point,
+            out: &mut Vec<(String, f64, f64, f64, f64)>,
+        ) {
+            for (pos, item) in frame.items() {
+                let p = Point::new(offset.x + pos.x, offset.y + pos.y);
+                match item {
+                    FrameItem::Group(group) => collect_text_boxes(&group.frame, p, out),
+                    FrameItem::Text(text) => {
+                        let width = text.width().to_pt();
+                        let height = text.size.to_pt();
+                        out.push((
+                            text.text.to_string(),
+                            p.x.to_pt(),
+                            p.x.to_pt() + width,
+                            p.y.to_pt() - height,
+                            p.y.to_pt(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut document = sample_document();
+        document.pdf.cover = false;
+        document.pdf.toc = false;
+        document.blocks = vec![
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("资源配置 (1)".into()),
+                    columns: vec![
+                        "Name".into(),
+                        "Kind".into(),
+                        "NameSpace".into(),
+                        "Message".into(),
+                        "Reason".into(),
+                        "Level".into(),
+                    ],
+                    rows: vec![
+                        vec![
+                            "unidock-agent".into(),
+                            "Deployment.apps/v1".into(),
+                            "unidock-system".into(),
+                            "ControllersImagePullPolicyRule".into(),
+                            "Always".into(),
+                            "WARNING".into(),
+                        ],
+                        vec![
+                            "pod-a".into(),
+                            "Pod/v1".into(),
+                            "default".into(),
+                            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                                .into(),
+                            "NextCol".into(),
+                            "ERROR".into(),
+                        ],
+                    ],
+                    empty_text: "暂无巡检数据".into(),
+                },
+                pdf_only: false,
+            },
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("Wide table".into()),
+                    columns: (1..=8).map(|i| format!("Col{i}")).collect(),
+                    rows: vec![vec![
+                        "AAAAAAAAAAAAAAAAAAAA".into(),
+                        "bbbbbbbbbbbbbbbbbbbb".into(),
+                        "ControllersImagePullPolicyRule".into(),
+                        "unidock-system".into(),
+                        "Deployment.apps/v1".into(),
+                        "kube_system_controller_manager".into(),
+                        "http://10.233.0.1:8080/api/v1".into(),
+                        "WARNING".into(),
+                    ]],
+                    empty_text: "empty".into(),
+                },
+                pdf_only: false,
+            },
+        ];
+
+        let renderer = PdfRenderer::new(&[], 1 << 20);
+        let source = typst_source(&document, "report", None);
+        let engine = TypstEngine::builder()
+            .fonts(renderer.fonts.clone())
+            .with_static_source_file_resolver([("main.typ", source)])
+            .build();
+        let compiled: PagedDocument = engine.compile("main.typ").output.unwrap();
+
+        let mut boxes = Vec::new();
+        for page in compiled.pages() {
+            collect_text_boxes(&page.frame, Point::zero(), &mut boxes);
+        }
+
+        // Verify no two text boxes on the same line overlap horizontally.
+        for i in 0..boxes.len() {
+            for j in (i + 1)..boxes.len() {
+                let (ref t1, x1_min, x1_max, y1_min, y1_max) = boxes[i];
+                let (ref t2, x2_min, x2_max, y2_min, y2_max) = boxes[j];
+                let y_overlap = y1_min < y2_max - 1.0 && y2_min < y1_max - 1.0;
+                let x_overlap = x1_min < x2_max - 0.5 && x2_min < x1_max - 0.5;
+                assert!(
+                    !(y_overlap && x_overlap),
+                    "text boxes overlap: {t1:?} ({x1_min:.1}..{x1_max:.1}, y={y1_min:.1}..{y1_max:.1}) vs {t2:?} ({x2_min:.1}..{x2_max:.1}, y={y2_min:.1}..{y2_max:.1})"
+                );
+            }
+        }
     }
 }
