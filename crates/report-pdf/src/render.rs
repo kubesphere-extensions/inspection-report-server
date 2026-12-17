@@ -163,6 +163,51 @@ fn typst_text(text: &ReportText) -> String {
     }
 }
 
+fn typst_cell_text(text: &ReportText) -> String {
+    let body = format!("cell-text({})", typst_string(text.text()));
+    match text {
+        ReportText::Plain(_) => body,
+        ReportText::Alert { .. } => format!("alert({body})"),
+    }
+}
+
+/// Estimates the single-line display width of a string in approximate ASCII
+/// character units (non-ASCII characters count as 2).
+fn display_width(text: &str) -> usize {
+    text.lines()
+        .map(|line| {
+            line.chars()
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Computes proportional `fr` column weights from header and cell display
+/// widths, clamped so short columns keep room for padding and long text
+/// columns do not starve neighbors.
+fn table_column_weights(table: &ReportTable) -> Vec<usize> {
+    const PADDING_UNITS: usize = 6;
+    const MIN_WEIGHT: usize = 12;
+    const MAX_WEIGHT: usize = 32;
+
+    table
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(col, header)| {
+            let mut max_w = display_width(header);
+            for row in &table.rows {
+                if let Some(cell) = row.get(col) {
+                    max_w = max_w.max(display_width(cell.text()));
+                }
+            }
+            (max_w + PADDING_UNITS).clamp(MIN_WEIGHT, MAX_WEIGHT)
+        })
+        .collect()
+}
+
 /// Typst language and region of a report language.
 pub fn typst_language(language: &str) -> (String, Option<String>) {
     let lower = language.to_ascii_lowercase();
@@ -217,20 +262,82 @@ const PREAMBLE: &str = r##"#let line-stroke = 1pt + rgb("#cccccc60")
 
 #let summary-line(parts) = block(inset: (left: 2em), below: 0.6em, parts.join())
 
-#let findings-table(headers, rows, empty) = {
+// Only slice printable ASCII runs, where byte offsets are character boundaries.
+// Bound the search to a line at a time even for very long hashes.
+#let wrap-token(token, width, opening, closing) = {
+  let start = 0
+  while start < token.len() {
+    // Keep opening and closing punctuation with the first and last pieces.
+    let piece(end) = {
+      let left = if start == 0 { opening } else { "" }
+      let right = if end == token.len() { closing } else { "" }
+      left + token.slice(start, end) + right
+    }
+    let fits(end) = measure(piece(end)).width <= width
+    let lo = start + 1
+    let hi = calc.min(start + 8, token.len())
+    while hi < token.len() and fits(hi) {
+      lo = hi
+      hi = calc.min(start + 2 * (hi - start), token.len())
+    }
+    while lo < hi {
+      let mid = calc.ceil((lo + hi) / 2)
+      if fits(mid) { lo = mid } else { hi = mid - 1 }
+    }
+    // Prefer a nearby separator or camel-case boundary over splitting a word.
+    if lo < token.len() {
+      // Include a following lowercase letter to recognize HTTP|Server even
+      // when only HTTPS fits. A separator outside the line must not win.
+      let next = token.slice(lo, lo + 1)
+      let prefix = token.slice(start, lo) + if next.contains(regex("[a-z]")) { next } else { "" }
+      let boundaries = prefix.matches(regex("[-/_.:,;=?&@]|[a-z0-9][A-Z]|[A-Z][A-Z][a-z]"))
+      if boundaries.len() > 0 {
+        let last = boundaries.last()
+        let cut = last.start + 1
+        if cut * 2 >= lo - start and fits(start + cut) { lo = start + cut }
+      }
+      box(piece(lo))
+      linebreak()
+    } else {
+      piece(lo)
+    }
+    start = lo
+  }
+}
+
+// Resolve inside the cell (and inside the badge, if present) so the
+// available width and font are the ones actually used for typesetting.
+#let cell-text(value) = layout(size => {
+  if measure(value).width <= size.width { return value }
+  let start = 0
+  let runs = regex("([（【「『《〈〔［｛“‘]*)([!-~]+)([）】」』》〉〕］｝”’，。：；！？、]*)")
+  for part in value.matches(runs) {
+    value.slice(start, part.start)
+    if measure(part.text).width <= size.width {
+      part.text
+    } else {
+      let (opening, token, closing) = part.captures
+      wrap-token(token, size.width, opening, closing)
+    }
+    start = part.end
+  }
+  value.slice(start)
+})
+
+#let findings-table(headers, rows, empty, widths) = {
   set table.header(repeat: true)
   show table.cell: set align(left + horizon)
   show table.cell.where(y: 0): set align(left + top)
   let body = if rows.len() == 0 {
-    (table.cell(colspan: headers.len(), align: center, empty),)
+    (table.cell(colspan: headers.len(), align: center, cell-text(empty)),)
   } else {
     rows.flatten()
   }
   table(
-    columns: (auto,) + (1fr,) * (headers.len() - 1),
+    columns: widths,
     inset: (x: 8pt, y: 8pt),
     stroke: (x, y) => (top: if y == 0 { line-stroke } else { none }, bottom: line-stroke),
-    table.header(..headers.map(header => strong(header))),
+    table.header(..headers.map(header => strong(cell-text(header)))),
     ..body,
   )
 }
@@ -253,6 +360,7 @@ fn render_table(table: &ReportTable, level: u8) -> String {
     if let Some(title) = &table.title {
         parts.push(format!("#heading(level: {level}, {})", typst_string(title)));
     }
+    let weights = table_column_weights(table);
     let headers = typst_array(
         &table
             .columns
@@ -264,11 +372,12 @@ fn render_table(table: &ReportTable, level: u8) -> String {
         &table
             .rows
             .iter()
-            .map(|row| typst_array(&row.iter().map(typst_text).collect::<Vec<_>>()))
+            .map(|row| typst_array(&row.iter().map(typst_cell_text).collect::<Vec<_>>()))
             .collect::<Vec<_>>(),
     );
+    let widths = typst_array(&weights.iter().map(|w| format!("{w}fr")).collect::<Vec<_>>());
     parts.push(format!(
-        "#findings-table({headers}, {rows}, {})",
+        "#findings-table({headers}, {rows}, {}, {widths})",
         typst_string(&table.empty_text)
     ));
     parts.join("\n")
@@ -295,7 +404,7 @@ fn render_block(block: &ReportBlock, out: &mut Vec<String>) {
                     format!(
                         "({}, {})",
                         typst_string(&item.label),
-                        typst_text(&item.value)
+                        typst_cell_text(&item.value)
                     )
                 })
                 .collect();
@@ -647,5 +756,344 @@ mod tests {
         let mut ours: Vec<String> = paper::PAPERS.iter().map(|name| name.to_string()).collect();
         ours.sort();
         assert_eq!(ours, typst);
+    }
+
+    #[test]
+    fn weights_table_columns_by_content() {
+        let table = ReportTable {
+            title: None,
+            columns: vec![
+                "Name".into(),
+                "Kind".into(),
+                "NameSpace".into(),
+                "Message".into(),
+                "Reason".into(),
+                "Level".into(),
+            ],
+            rows: vec![vec![
+                "unidock-agent".into(),
+                "Deployment.apps/v1".into(),
+                "unidock-system".into(),
+                "ControllersImagePullPolicyRule".into(),
+                "当前资源镜像拉取策略为 Always，需要修改为 IfNotPresent".into(),
+                "WARNING".into(),
+            ]],
+            empty_text: "暂无巡检数据".into(),
+        };
+        let weights = table_column_weights(&table);
+        assert_eq!(weights.len(), 6);
+        // Long text columns get strictly more weight than short columns like Level.
+        assert!(weights[3] > weights[5], "{weights:?}");
+        assert!(weights[4] > weights[5], "{weights:?}");
+    }
+
+    use typst::layout::{Frame, FrameItem, Point};
+
+    fn collect_text_boxes(
+        frame: &Frame,
+        offset: Point,
+        out: &mut Vec<(String, f64, f64, f64, f64)>,
+    ) {
+        for (pos, item) in frame.items() {
+            let p = Point::new(offset.x + pos.x, offset.y + pos.y);
+            match item {
+                FrameItem::Group(group) => collect_text_boxes(&group.frame, p, out),
+                FrameItem::Text(text) => {
+                    let width = text.width().to_pt();
+                    let height = text.size.to_pt();
+                    out.push((
+                        text.text.to_string(),
+                        p.x.to_pt(),
+                        p.x.to_pt() + width,
+                        p.y.to_pt() - height,
+                        p.y.to_pt(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn cell_text_wraps_punctuation_and_acronyms() {
+        let renderer = PdfRenderer::new(&[], 1 << 20);
+        // Choose widths from the active font so the test needs no system fonts.
+        for (value, fitting_prefix) in [
+            ("规则（pod-12345678901）", "pod-12345678901"),
+            ("规则（ControllersImagePullPolicyRule）", "Controllers"),
+            ("策略为ControllersImagePullPolicyRule，请修改", "PolicyRule"),
+            ("HTTPServerStatus", "HTTPS"),
+            ("URLPath", "URLP"),
+        ] {
+            let source = format!(
+                r#"{PREAMBLE}
+#set page(margin: 0pt)
+#set text(size: 9pt, lang: "zh")
+#context page(width: measure("{fitting_prefix}").width, height: auto, cell-text("{value}"))
+"#
+            );
+            let engine = TypstEngine::builder()
+                .fonts(renderer.fonts.clone())
+                .with_static_source_file_resolver([("main.typ", source)])
+                .build();
+            let compiled: PagedDocument = engine.compile("main.typ").output.unwrap();
+            let mut boxes = Vec::new();
+            for page in compiled.pages() {
+                collect_text_boxes(&page.frame, Point::zero(), &mut boxes);
+                let width = page.frame.width().to_pt();
+                assert!(
+                    boxes.iter().all(|b| b.2 <= width + 0.01),
+                    "{value} {width}: {boxes:?}"
+                );
+            }
+            let text: String = boxes.iter().map(|b| b.0.as_str()).collect();
+            assert_eq!(text, value);
+            if let Some(acronym) = ["HTTP", "URL"].into_iter().find(|a| value.starts_with(a)) {
+                assert_eq!(boxes[0].0, acronym);
+            }
+        }
+    }
+
+    #[test]
+    fn measured_wrap_preserves_text_and_respects_the_container() {
+        let renderer = PdfRenderer::new(&[], 1 << 20);
+        let source = format!(
+            r#"{PREAMBLE}
+#set text(size: 9pt)
+#block(width: 33pt, cell-text("pod-12"))
+#block(width: 44pt, cell-text("mmmmmmmmmmmmm"))
+#block(width: 44pt, cell-text("0123456-0123456-0123456"))
+"#
+        );
+        let engine = TypstEngine::builder()
+            .fonts(renderer.fonts.clone())
+            .with_static_source_file_resolver([("main.typ", source)])
+            .build();
+        let compiled: PagedDocument = engine.compile("main.typ").output.unwrap();
+        let mut boxes = Vec::new();
+        for page in compiled.pages() {
+            collect_text_boxes(&page.frame, Point::zero(), &mut boxes);
+        }
+        assert_eq!(boxes[0].0, "pod-12");
+        assert!(
+            boxes
+                .iter()
+                .all(|(_, left, right, ..)| right - left <= 44.01)
+        );
+        let text: String = boxes.iter().map(|b| b.0.as_str()).collect();
+        assert_eq!(text, "pod-12mmmmmmmmmmmmm0123456-0123456-0123456");
+    }
+
+    #[test]
+    fn long_table_cells_do_not_overlap_neighbors() {
+        let mut document = sample_document();
+        document.pdf.cover = false;
+        document.pdf.toc = false;
+        document.blocks = vec![
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("资源配置 (1)".into()),
+                    columns: vec![
+                        "Name".into(),
+                        "Kind".into(),
+                        "NameSpace".into(),
+                        "Message".into(),
+                        "Reason".into(),
+                        "Level".into(),
+                    ],
+                    rows: vec![
+                        vec![
+                            "unidock-agent".into(),
+                            "Deployment.apps/v1".into(),
+                            "unidock-system".into(),
+                            "ControllersImagePullPolicyRule".into(),
+                            "Always".into(),
+                            "WARNING".into(),
+                        ],
+                        vec![
+                            "pod-a".into(),
+                            "Pod/v1".into(),
+                            "default".into(),
+                            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                                .into(),
+                            "NextCol".into(),
+                            "ERROR".into(),
+                        ],
+                    ],
+                    empty_text: "暂无巡检数据".into(),
+                },
+                pdf_only: false,
+            },
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("Wide table".into()),
+                    columns: (1..=8).map(|i| format!("Col{i}")).collect(),
+                    rows: vec![vec![
+                        "AAAAAAAAAAAAAAAAAAAA".into(),
+                        "bbbbbbbbbbbbbbbbbbbb".into(),
+                        "ControllersImagePullPolicyRule".into(),
+                        "unidock-system".into(),
+                        "Deployment.apps/v1".into(),
+                        "kube_system_controller_manager".into(),
+                        "http://10.233.0.1:8080/api/v1".into(),
+                        "WARNING".into(),
+                    ]],
+                    empty_text: "empty".into(),
+                },
+                pdf_only: false,
+            },
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("Narrow short column".into()),
+                    columns: (1..=8).map(|i| format!("Col{i}")).collect(),
+                    rows: vec![
+                        std::iter::once("WARNING".into())
+                            .chain(std::iter::repeat_n("X".into(), 7))
+                            .collect(),
+                        std::iter::once("OK".into())
+                            .chain(std::iter::repeat_n("one two three four five six".into(), 7))
+                            .collect(),
+                    ],
+                    empty_text: "empty".into(),
+                },
+                pdf_only: false,
+            },
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("Hyphenated digits".into()),
+                    columns: (1..=6).map(|i| format!("Col{i}")).collect(),
+                    rows: vec![vec![
+                        "1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567".into(),
+                        "Next".into(),
+                        "Last".into(),
+                        "A".into(),
+                        "B".into(),
+                        "C".into(),
+                    ]],
+                    empty_text: "empty".into(),
+                },
+                pdf_only: false,
+            },
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("Long alert badge".into()),
+                    columns: vec!["Alert".into(), "Next".into(), "Last".into()],
+                    rows: vec![vec![
+                        ReportText::Alert {
+                            alert: "0123456789abcdef".repeat(6),
+                        },
+                        "Next".into(),
+                        "Last".into(),
+                    ]],
+                    empty_text: "empty".into(),
+                },
+                pdf_only: false,
+            },
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("Narrow identifiers".into()),
+                    columns: (1..=5).map(|i| format!("Col{i}")).collect(),
+                    rows: vec![
+                        vec![
+                            "pod-12".into(),
+                            "Next".into(),
+                            "Last".into(),
+                            "A".into(),
+                            "B".into(),
+                        ],
+                        std::iter::once("OK".into())
+                            .chain(std::iter::repeat_n("one two three four five six".into(), 4))
+                            .collect(),
+                    ],
+                    empty_text: "empty".into(),
+                },
+                pdf_only: false,
+            },
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("Wide glyphs".into()),
+                    columns: (1..=6).map(|i| format!("Col{i}")).collect(),
+                    rows: vec![
+                        vec![
+                            "mmmmmmmmmmmmm".into(),
+                            "Next".into(),
+                            "Last".into(),
+                            "A".into(),
+                            "B".into(),
+                            "C".into(),
+                        ],
+                        vec!["one two three four five six".into(); 6],
+                    ],
+                    empty_text: "empty".into(),
+                },
+                pdf_only: false,
+            },
+            ReportBlock::Table {
+                level: 2,
+                table: ReportTable {
+                    title: Some("Multi-page table".into()),
+                    columns: vec!["ID".into(), "Name".into(), "Status".into()],
+                    rows: (1..=70)
+                        .map(|i| {
+                            vec![
+                                ReportText::Plain(i.to_string()),
+                                ReportText::Plain(format!("pod-{i}")),
+                                "Ready".into(),
+                            ]
+                        })
+                        .collect(),
+                    empty_text: "empty".into(),
+                },
+                pdf_only: false,
+            },
+        ];
+
+        let renderer = PdfRenderer::new(&[], 1 << 20);
+        let source = typst_source(&document, "report", None);
+        let engine = TypstEngine::builder()
+            .fonts(renderer.fonts.clone())
+            .with_static_source_file_resolver([("main.typ", source)])
+            .build();
+        let compiled: PagedDocument = engine.compile("main.typ").output.unwrap();
+        assert!(compiled.pages().len() >= 2, "expected a multi-page PDF");
+
+        // Verify per page that no two text boxes on the same line overlap horizontally,
+        // and that short identifiers like "pod-12" remain searchable without U+200B.
+        let mut pod_count = 0;
+        let mut found_agent = false;
+        for (page_index, page) in compiled.pages().iter().enumerate() {
+            let mut boxes = Vec::new();
+            collect_text_boxes(&page.frame, Point::zero(), &mut boxes);
+            for (text, ..) in &boxes {
+                assert!(
+                    !text.contains('\u{200b}'),
+                    "unexpected soft break: {text:?}"
+                );
+                pod_count += usize::from(text == "pod-12");
+                found_agent |= text == "unidock-agent";
+            }
+            for i in 0..boxes.len() {
+                for j in (i + 1)..boxes.len() {
+                    let (ref t1, x1_min, x1_max, y1_min, y1_max) = boxes[i];
+                    let (ref t2, x2_min, x2_max, y2_min, y2_max) = boxes[j];
+                    let y_overlap = y1_min < y2_max - 1.0 && y2_min < y1_max - 1.0;
+                    let x_overlap = x1_min < x2_max - 0.5 && x2_min < x1_max - 0.5;
+                    assert!(
+                        !(y_overlap && x_overlap),
+                        "page {} text boxes overlap: {t1:?} ({x1_min:.1}..{x1_max:.1}, y={y1_min:.1}..{y1_max:.1}) vs {t2:?} ({x2_min:.1}..{x2_max:.1}, y={y2_min:.1}..{y2_max:.1})",
+                        page_index + 1,
+                    );
+                }
+            }
+        }
+        assert_eq!(pod_count, 2, "expected intact identifiers in both tables");
+        assert!(found_agent);
     }
 }
